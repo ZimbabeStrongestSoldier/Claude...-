@@ -1,7 +1,7 @@
 -- Minimal Verfall: Auto-Pin Buffs + NoGrab/NoBite + Nape Extender  (stability + lag fix)
 --
 -- Hotkeys (unchanged):  F1/F2/F3 = buff tiers   F4 = NoGrab   F5 = Nape Extender   F6 = everything on/off
---                       F7 = Gas Bar on/off (on from load)
+--                       F7 = Gas Bar on/off (on from load). Hold Shift and drag it with the mouse to move it.
 --
 -- WHAT WAS CRASHING IT
 --   Matcha is an EXTERNAL VM: an instance it hands you is just a memory address, it does not keep
@@ -593,8 +593,53 @@ local GEAR_MAX_GAS = {
     ["Generation 3 Gear"] = 100, ["Generation 4 Gear"] = 100, ["Sickle Gear"] = 100,
     ["APG Generation 0"] = 100, ["APG Generation 1"] = 100,
 }
-local GasBar = { on = true, gear = nil, bonus = 0, checkAt = -1, els = nil }
+local GasBar = { on = true, gear = nil, bonus = 0, checkAt = -1, els = nil,
+    px = nil, py = nil,                  -- your position (top-left of the bar); nil = default spot
+    drag = nil, wasDown = false }        -- drag = { ox, oy } while Shift-dragging
 local GB_W, GB_H = 260, 14
+local GB_FILE = "VerfallMini_GasBar.txt"  -- "x,y", written when a drag ends, read at load
+local gbMouse = LocalPlayer:GetMouse()
+
+pcall(function()
+    if type(isfile) == "function" and isfile(GB_FILE) then
+        local x, y = string.match(readfile(GB_FILE), "^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)")
+        GasBar.px, GasBar.py = tonumber(x), tonumber(y)
+    end
+end)
+
+-- Hold Shift (either one) and drag the bar or its text with the left mouse button. Free the cursor
+-- first if the game has it locked. Saved to GB_FILE when you let go, so it stays put next time.
+local function gbShift()
+    for _, vk in ipairs({ 0x10, 0xA0, 0xA1 }) do
+        local ok, d = pcall(iskeypressed, vk)
+        if ok and d then return true end
+    end
+    return false
+end
+
+local function gbDrag(x, y, vw, vh)
+    local okD, down = pcall(ismouse1pressed)
+    down = okD and down or false
+    local mx, my = gbMouse.X, gbMouse.Y
+    if GasBar.drag then
+        if down then
+            GasBar.px = math.clamp(mx - GasBar.drag.ox, 0, math.max(0, vw - GB_W))
+            GasBar.py = math.clamp(my - GasBar.drag.oy, 20, math.max(20, vh - GB_H))
+        else
+            GasBar.drag = nil
+            pcall(function()
+                if type(writefile) == "function" then
+                    writefile(GB_FILE, string.format("%d,%d", GasBar.px or x, GasBar.py or y))
+                end
+            end)
+        end
+    elseif down and not GasBar.wasDown and gbShift()
+        and mx >= x and mx <= x + GB_W and my >= y - 20 and my <= y + GB_H then
+        -- only a press that STARTS on the bar picks it up (not a held click dragged onto it)
+        GasBar.drag = { ox = mx - x, oy = my - y }
+    end
+    GasBar.wasDown = down
+end
 
 local function gbMake()
     if GasBar.els then return GasBar.els end
@@ -658,7 +703,11 @@ local function gbTick()
 
     local vw, vh = 1920, 1080
     pcall(function() local vp = Workspace.CurrentCamera.ViewportSize; vw, vh = vp.X, vp.Y end)
-    local x, y = math.floor(vw / 2 - GB_W / 2), math.floor(vh - 120)
+    -- default spot: bottom centre, 200 px up (clear of the game's velocity readout)
+    local x = GasBar.px or math.floor(vw / 2 - GB_W / 2)
+    local y = GasBar.py or math.floor(vh - 200)
+    pcall(gbDrag, x, y, vw, vh)
+    x, y = math.floor(GasBar.px or x), math.floor(GasBar.py or y)
     local col = frac > 0.5 and Color3.fromRGB(80, 220, 120)
         or frac > 0.2 and Color3.fromRGB(240, 180, 60) or Color3.fromRGB(235, 70, 60)
 
@@ -724,7 +773,8 @@ applyAutoPin()
 task.spawn(function()
     while running() do
         if GasBar.on then pcall(gbTick) end
-        task.wait(0.1)
+        -- 10 Hz normally; smooth (~100 Hz) only while Shift is held, so dragging follows the mouse
+        if GasBar.on and (GasBar.drag or gbShift()) then task.wait(0.01) else task.wait(0.1) end
     end
     gbDestroy()
 end)
