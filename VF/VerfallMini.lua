@@ -1,7 +1,7 @@
 -- Minimal Verfall: Auto-Pin Buffs + NoGrab/NoBite + Nape Extender  (stability + lag fix)
 --
 -- Hotkeys (unchanged):  F1/F2/F3 = buff tiers   F4 = NoGrab   F5 = Nape Extender   F6 = everything on/off
---                       F7 = Gas Bar on/off (on from load). Hold Shift and drag it with the mouse to move it.
+--                       HOLD F7 (0.6 s) = Gas Bar on/off (on from load). Hold Shift and drag it with the mouse to move it.
 --
 -- WHAT WAS CRASHING IT
 --   Matcha is an EXTERNAL VM: an instance it hands you is just a memory address, it does not keep
@@ -780,7 +780,7 @@ task.spawn(function()
 end)
 
 print("[Verfall Minimal] Started: Tier 1 + NoGrab + NoBite + Nape Extender (F5)")
-toast("Online - F1/F2/F3: Tiers | F4: NoGrab | F5: Nape | F6: Toggle All | F7: Gas Bar")
+toast("Online - F1/F2/F3: Tiers | F4: NoGrab | F5: Nape | F6: Toggle All | Hold F7: Gas Bar")
 
 -- ============================================================
 -- HOTKEYS (one thread polls all six)
@@ -835,19 +835,29 @@ local HOTKEYS = {
     { code = 0x73, fn = toggleNoGrab },
     { code = 0x74, fn = toggleNape },
     { code = 0x75, fn = toggleAll },
-    { code = 0x76, fn = toggleGasBar },
+    { code = 0x76, fn = toggleGasBar, hold = 0.6 },   -- F7 must be HELD, so a stray tap can't hide the bar
 }
 
 task.spawn(function()
     local ready = false
     local wasDown = {}
+    local heldSince, holdFired = {}, {}   -- hold keys: when the press started, and whether it fired
     while running() do
         local anyDown = false
         for _, k in ipairs(HOTKEYS) do
             local ok, down = pcall(iskeypressed, k.code)
             down = (ok and down) or false
             if down then anyDown = true end
-            if ready and down and not wasDown[k.code] then
+            if k.hold then
+                -- fires ONCE when held for k.hold seconds; letting go re-arms it
+                if ready and down then
+                    if not wasDown[k.code] then heldSince[k.code], holdFired[k.code] = os.clock(), false end
+                    if not holdFired[k.code] and os.clock() - (heldSince[k.code] or os.clock()) >= k.hold then
+                        holdFired[k.code] = true
+                        pcall(k.fn)
+                    end
+                end
+            elseif ready and down and not wasDown[k.code] then
                 pcall(k.fn)
             end
             wasDown[k.code] = down
