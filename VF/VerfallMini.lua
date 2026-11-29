@@ -1,6 +1,7 @@
 -- Minimal Verfall: Auto-Pin Buffs + NoGrab/NoBite + Nape Extender  (stability + lag fix)
 --
 -- Hotkeys (unchanged):  F1/F2/F3 = buff tiers   F4 = NoGrab   F5 = Nape Extender   F6 = everything on/off
+--                       F7 = Gas Bar on/off (on from load)
 --
 -- WHAT WAS CRASHING IT
 --   Matcha is an EXTERNAL VM: an instance it hands you is just a memory address, it does not keep
@@ -575,6 +576,109 @@ local function applyAutoPin()
 end
 
 -- ============================================================
+-- GAS BAR (F7)
+-- ============================================================
+-- Your gear's gas, bottom centre of the screen: "Gas  87 / 100" over a bar that goes green -> amber -> red.
+-- Current gas = the "Gas" attribute on your character (Workspace.World.Characters.<you>): the game sends
+-- every change to the server ("UpdateMetadata") and the server mirrors it there.
+-- Max gas = OdmClass: MaxGas = <gear's MaxGas> + a bonus from the server. The per-gear MaxGas values
+-- below were read live (2026-11-30): the gear modules aren't kept in the game tree, so they are written
+-- here. The bonus is taken as ClientInformation.MaxGasAdditive (0 when read). If gas ever reads above the
+-- max, the max follows it, so the bar never overflows.
+-- Read-only, 10 times a second; the gear and the bonus are re-checked every 2 s. Nothing is stored but
+-- strings and numbers (see header), and the bar hides with no character or no gear equipped.
+local GEAR_MAX_GAS = {
+    ["Prototype Gear"] = 75, ["Prototype Mark 2 Gear"] = 85,
+    ["Generation 0 Gear"] = 100, ["Generation 1 Gear"] = 100, ["Generation 2 Gear"] = 100,
+    ["Generation 3 Gear"] = 100, ["Generation 4 Gear"] = 100, ["Sickle Gear"] = 100,
+    ["APG Generation 0"] = 100, ["APG Generation 1"] = 100,
+}
+local GasBar = { on = true, gear = nil, bonus = 0, checkAt = -1, els = nil }
+local GB_W, GB_H = 260, 14
+
+local function gbMake()
+    if GasBar.els then return GasBar.els end
+    local e = {}
+    pcall(function()
+        e.bg = Drawing.new("Square")
+        e.bg.Filled, e.bg.Color, e.bg.Transparency, e.bg.ZIndex = true, Color3.fromRGB(15, 15, 18), 0.75, 50
+        e.fill = Drawing.new("Square")
+        e.fill.Filled, e.fill.Transparency, e.fill.ZIndex = true, 0.95, 51
+        e.edge = Drawing.new("Square")
+        e.edge.Filled, e.edge.Thickness, e.edge.Color, e.edge.Transparency, e.edge.ZIndex =
+            false, 1, Color3.fromRGB(0, 0, 0), 1, 52
+        e.text = Drawing.new("Text")
+        e.text.Size, e.text.Center, e.text.Outline, e.text.Color, e.text.ZIndex =
+            15, true, true, Color3.fromRGB(240, 240, 240), 53
+    end)
+    GasBar.els = e
+    return e
+end
+
+local function gbHide()
+    if not GasBar.els then return end
+    for _, d in pairs(GasBar.els) do pcall(function() d.Visible = false end) end
+end
+
+local function gbDestroy()
+    if not GasBar.els then return end
+    for _, d in pairs(GasBar.els) do pcall(function() d:Remove() end) end
+    GasBar.els = nil
+end
+
+-- the equipped gear's name (a string), found among the character's children
+local function gbGear(char)
+    if GasBar.gear and char:FindFirstChild(GasBar.gear) then return GasBar.gear end
+    for name in pairs(GEAR_MAX_GAS) do
+        if char:FindFirstChild(name) then return name end
+    end
+    return nil
+end
+
+local function gbTick()
+    local char = LocalPlayer.Character
+    if not char then gbHide(); return end
+    local now = os.clock()
+    if now - GasBar.checkAt >= 2 then
+        GasBar.checkAt = now
+        GasBar.gear = gbGear(char)
+        local b = 0
+        pcall(function()
+            local ci = LocalPlayer:FindFirstChild("ClientInformation")
+            b = ci and tonumber(ci:GetAttribute("MaxGasAdditive")) or 0
+        end)
+        GasBar.bonus = b or 0
+    end
+    local gas = tonumber(char:GetAttribute("Gas"))
+    if not (GasBar.gear and gas) then gbHide(); return end
+    local max = (GEAR_MAX_GAS[GasBar.gear] or 100) + (GasBar.bonus or 0)
+    if gas > max then max = gas end
+    if max <= 0 then gbHide(); return end
+    local frac = math.clamp(gas / max, 0, 1)
+
+    local vw, vh = 1920, 1080
+    pcall(function() local vp = Workspace.CurrentCamera.ViewportSize; vw, vh = vp.X, vp.Y end)
+    local x, y = math.floor(vw / 2 - GB_W / 2), math.floor(vh - 120)
+    local col = frac > 0.5 and Color3.fromRGB(80, 220, 120)
+        or frac > 0.2 and Color3.fromRGB(240, 180, 60) or Color3.fromRGB(235, 70, 60)
+
+    local e = gbMake()
+    if not (e.bg and e.fill and e.edge and e.text) then return end
+    e.bg.Position, e.bg.Size, e.bg.Visible = Vector2.new(x, y), Vector2.new(GB_W, GB_H), true
+    e.fill.Position, e.fill.Size, e.fill.Color = Vector2.new(x, y), Vector2.new(math.floor(GB_W * frac + 0.5), GB_H), col
+    e.fill.Visible = frac > 0
+    e.edge.Position, e.edge.Size, e.edge.Visible = Vector2.new(x, y), Vector2.new(GB_W, GB_H), true
+    e.text.Text = string.format("Gas  %d / %d", math.floor(gas + 0.5), math.floor(max + 0.5))
+    e.text.Position, e.text.Visible = Vector2.new(x + GB_W / 2, y - 18), true
+end
+
+local function toggleGasBar()
+    GasBar.on = not GasBar.on
+    if not GasBar.on then gbHide() end
+    toast(GasBar.on and "Gas Bar: ON" or "Gas Bar: OFF")
+end
+
+-- ============================================================
 -- TIER PRESETS (F1/F2/F3) - values live in TIER_PRESETS at the top of the file
 -- ============================================================
 
@@ -603,6 +707,7 @@ local function UnloadScript()
     -- Restore the game's original buff values for anything we're still pinning
     -- (released attributes are skipped inside restoreOriginalBuffs).
     restoreOriginalBuffs()
+    gbDestroy()
     _G.VERFALL_MINI = nil
 end
 
@@ -615,9 +720,17 @@ _G.VERFALL_MINI = { unload = UnloadScript, session = SESSION }
 pcall(syncTitans)
 startTitanRefresh()
 applyAutoPin()
+-- Gas Bar loop: started here, after _G.VERFALL_MINI is set, or running() would end it at once
+task.spawn(function()
+    while running() do
+        if GasBar.on then pcall(gbTick) end
+        task.wait(0.1)
+    end
+    gbDestroy()
+end)
 
 print("[Verfall Minimal] Started: Tier 1 + NoGrab + NoBite + Nape Extender (F5)")
-toast("Online - F1/F2/F3: Tiers | F4: NoGrab | F5: Nape | F6: Toggle All")
+toast("Online - F1/F2/F3: Tiers | F4: NoGrab | F5: Nape | F6: Toggle All | F7: Gas Bar")
 
 -- ============================================================
 -- HOTKEYS (one thread polls all six)
@@ -672,6 +785,7 @@ local HOTKEYS = {
     { code = 0x73, fn = toggleNoGrab },
     { code = 0x74, fn = toggleNape },
     { code = 0x75, fn = toggleAll },
+    { code = 0x76, fn = toggleGasBar },
 }
 
 task.spawn(function()
