@@ -1,0 +1,694 @@
+-- Minimal Verfall: Auto-Pin Buffs + NoGrab/NoBite + Nape Extender  (stability + lag fix)
+--
+-- Hotkeys (unchanged):  F1/F2/F3 = buff tiers   F4 = NoGrab   F5 = Nape Extender   F6 = everything on/off
+--
+-- WHAT WAS CRASHING IT
+--   Matcha is an EXTERNAL VM: an instance it hands you is just a memory address, it does not keep
+--   the object alive. Once a titan despawns, any stored part reference points at freed memory, and
+--   reading anything through it (even .Parent) is a raw read of that memory. That cannot be caught
+--   by pcall and takes the whole VM down. The previous revision's "liveness check" did exactly that:
+--   alive(part) read .Parent through stored references of despawned titans every 0.5s
+--   (pruneHitboxes, on from load because NoGrab/NoBite default on) and 25x/sec with the nape
+--   extender on (pruneTracker). Titans spawn and die in waves, so it was only a matter of time.
+--
+--   Fix: NOTHING here stores an instance any more. The stores hold address strings and plain
+--   values only. Every pass re-lists World.Titans with GetChildren (which only ever returns live
+--   children) and matches by address; anything that did not turn up is forgotten without ever
+--   being touched. Restores go through those fresh references too.
+--
+-- WHAT WAS LAGGING IT
+--   * Nape extender ran a 25Hz pass even while you were NOT swinging, reading every tracked nape
+--     twice per pass. Now idle costs nothing: one shrink pass when the swing ends, then nothing.
+--   * Every swing pass looked up and read the position of EVERY titan on the map (25x/sec while
+--     M1 is held). Now a sweep picks the titans within reach + 150 studs, at the start of each
+--     swing and every 0.5s during it, and the 25Hz pass only touches those.
+--   * IsA() returns true for EVERYTHING on Matcha, so "disable welds" wrote Enabled on every child
+--     of the nape. Now matched by ClassName.
+--   * Removed the "Running" toast that fired every 10s forever.
+--   * Your character is re-read when needed instead of cached, so dying/respawning can't leave a
+--     stale reference either.
+--
+-- Uses _G.VERFALL_MINI (was _G.VERFALL, which the full Verfall script also uses - loading one
+-- unloaded the other). An old copy of this script is still detected and unloaded. For a fully
+-- clean start after the crashy version, rejoin before running this.
+--
+-- Tuning: TIER_PRESETS (per-tier buff values, right below), NapeFollowRange, AutoPinEvery.
+
+-- ============================================================
+-- TIER PRESETS (F1/F2/F3)  -  edit these to tune each tier up or down
+-- ============================================================
+--   HookRange           hook reach in studs
+--   OdmHookVeloGain     speed gained while hooked
+--   OdmPassiveVeloGain  speed gained while not hooked
+--   GasConservation     gas saving
+--   OdmVeloCap = nil  ->  hand the cap back to the game (write captured
+--                         original once, then leave it alone)
+--   OdmVeloCap = <n>  ->  pin cap to n (overrides game every cycle)
+local TIER_PRESETS = {
+    ["1 (Subtle)"]   = { HookRange = 150, OdmHookVeloGain = 4, OdmPassiveVeloGain = 3, GasConservation = 0.5, OdmVeloCap = nil },
+    ["2 (Balanced)"] = { HookRange = 200, OdmHookVeloGain = 4, OdmPassiveVeloGain = 3, GasConservation = 0.7, OdmVeloCap = nil },
+    ["3 (Sweaty)"]   = { HookRange = 200, OdmHookVeloGain = 5, OdmPassiveVeloGain = 3, GasConservation = 1,   OdmVeloCap = 1   },
+}
+
+-- Values pinned from the moment the script loads, until you press F1/F2/F3.
+-- (These are NOT the same as Tier 1.)
+local STARTUP_BUFFS = { HookRange = 150, OdmHookVeloGain = 3, OdmPassiveVeloGain = 3, GasConservation = 0.6, OdmVeloCap = nil }
+
+if _G.VERFALL and _G.VERFALL.session and _G.VERFALL.unload then pcall(_G.VERFALL.unload) end
+if _G.VERFALL_MINI and _G.VERFALL_MINI.unload then pcall(_G.VERFALL_MINI.unload) end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+-- Unique identity for THIS injection. Old threads compare against their own copy,
+-- so they exit even if a new script has already re-populated _G.VERFALL_MINI.
+local SESSION = {}
+local function running() return _G.VERFALL_MINI ~= nil and _G.VERFALL_MINI.session == SESSION end
+
+-- ============================================================
+-- HELPERS
+-- ============================================================
+
+local function toast(msg)
+    pcall(function() notify(msg, "Verfall", 2) end)
+end
+
+local function addrOf(inst)
+    local ok, a = pcall(function() return inst.Address end)
+    if not ok or not a then return "" end
+    return tostring(a)
+end
+
+-- World.Titans lives for the whole server, so this one folder reference is safe to keep; it is
+-- re-resolved every few seconds anyway. Titans INSIDE it are never kept between passes.
+local titansFolder, titansFolderAt = nil, -1
+local function getTitans()
+    local now = os.clock()
+    if titansFolder == nil or now - titansFolderAt > 3 then
+        titansFolderAt = now
+        titansFolder = nil
+        pcall(function()
+            local world = Workspace:FindFirstChild("World")
+            titansFolder = world and world:FindFirstChild("Titans") or nil
+        end)
+    end
+    return titansFolder
+end
+
+local function liveTitans()
+    local folder = getTitans()
+    if not folder then return {} end
+    local ok, kids = pcall(function() return folder:GetChildren() end)
+    return (ok and kids) or {}
+end
+
+local function getTitanPos(titan)
+    local ok, pos = pcall(function()
+        local hrp = titan:FindFirstChild("HumanoidRootPart")
+        return hrp and hrp.Position or nil
+    end)
+    return ok and pos or nil
+end
+
+local function napeOf(titan)
+    local ok, nape = pcall(function()
+        local dp = titan:FindFirstChild("DamagePoints")
+        return dp and dp:FindFirstChild("Nape") or nil
+    end)
+    return ok and nape or nil
+end
+
+local function myPosition()
+    local ok, pos = pcall(function()
+        local char = LocalPlayer.Character
+        local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+        return hrp and hrp.Position or nil
+    end)
+    return ok and pos or nil
+end
+
+local JOINT_CLASSES = { WeldConstraint = true, Weld = true, Motor6D = true }
+local function setJoints(p, enabled)
+    pcall(function()
+        for _, j in ipairs(p:GetChildren()) do
+            if JOINT_CLASSES[j.ClassName] then
+                pcall(function() j.Enabled = enabled end)
+            end
+        end
+    end)
+end
+
+-- Buffer state: your target values
+-- target ~= nil  ->  pin this value every cycle
+-- target == nil  ->  hand the attribute back to the game (write original once)
+local BuffsState = {
+    HookRange          = { target = STARTUP_BUFFS.HookRange },
+    GasConservation    = { target = STARTUP_BUFFS.GasConservation },
+    OdmHookVeloGain    = { target = STARTUP_BUFFS.OdmHookVeloGain },
+    OdmPassiveVeloGain = { target = STARTUP_BUFFS.OdmPassiveVeloGain },
+    OdmVeloCap         = { target = STARTUP_BUFFS.OdmVeloCap },
+}
+
+local Pins = {
+    AntiTitan = nil,
+    AutoPin = nil,
+    NapeFollow = nil,
+}
+
+local Features = {
+    NoGrab = true,
+    NoBite = true,
+    AutoPin = true,
+    NapeFollow = false,  -- toggle with F5
+    ExtendNape = true,
+}
+
+local AutoPinEvery = 5
+local NapeFollowRange = 60  -- change this to adjust range (30-900)
+local MAX_NAPES = 8         -- napes extended per pass, closest first
+local SWEEP_MARGIN = 150    -- studs past NapeFollowRange a titan may be and still be checked per pass
+local MAX_TRACKED = 128     -- backstop against runaway growth
+
+-- ============================================================
+-- NAPE EXTENDER
+-- ============================================================
+
+-- TrackedTitans[titanAddr] = napeAddr     titans whose nape we have changed
+-- NapeOriginals[napeAddr]  = { size, transparency, massless, state, sized }
+-- Address strings and plain values only - no instance is ever stored (see header).
+local TrackedTitans = {}
+local NapeOriginals = {}
+local Candidates = {}       -- [titanAddr] = true: within reach + margin at the last sweep
+
+local function forgetTitan(tk)
+    local nk = TrackedTitans[tk]
+    if nk then NapeOriginals[nk] = nil end
+    TrackedTitans[tk] = nil
+end
+
+-- Re-picks which titans are close enough to bother with, and forgets despawned ones by address.
+local function sweepCandidates(myPos)
+    local fresh, live = {}, {}
+    local reach = NapeFollowRange + SWEEP_MARGIN
+    local n = 0
+    for _, t in ipairs(liveTitans()) do
+        local tk = addrOf(t)
+        if tk ~= "" then
+            live[tk] = true
+            local p = getTitanPos(t)
+            if p and (myPos - p).Magnitude <= reach then fresh[tk] = true end
+        end
+    end
+    Candidates = fresh
+    for tk in pairs(TrackedTitans) do
+        if live[tk] then n = n + 1 else forgetTitan(tk) end
+    end
+    if n > MAX_TRACKED then TrackedTitans, NapeOriginals = {}, {} end
+end
+
+local function setBig(p, nk, size, target)
+    local s = NapeOriginals[nk]
+    if not s then
+        local ok, snap = pcall(function()
+            return { size = p.Size, transparency = p.Transparency, massless = p.Massless }
+        end)
+        s = (ok and snap) or {}
+        NapeOriginals[nk] = s
+    end
+    if s.state ~= "big" then
+        s.state = "big"
+        s.sized = nil
+        pcall(function() p.Anchored = true end)
+        pcall(function() p.CanCollide = false end)
+        pcall(function() p.CanQuery = true end)
+        pcall(function() p.CanTouch = true end)
+        pcall(function() p.Massless = true end)
+        pcall(function() p.Transparency = 1 end)
+        pcall(function() p.LocalTransparencyModifier = 1 end)
+        setJoints(p, false)
+    end
+    if s.sized ~= size then
+        s.sized = size
+        pcall(function() p.Size = Vector3.new(size, size, size) end)
+    end
+    pcall(function() p.CFrame = CFrame.new(target) end)
+end
+
+local function setTiny(p, s)
+    if not s then return end
+    if s.state ~= "tiny" then
+        s.state = "tiny"
+        pcall(function() p.CanTouch = false end)
+    end
+    if s.sized ~= 0.5 then
+        s.sized = 0.5
+        pcall(function() p.Size = Vector3.new(0.5, 0.5, 0.5) end)
+    end
+end
+
+local function restoreOneNape(p, snap)
+    -- unanchor first, and give every write its own pcall so one failure
+    -- cannot leave the nape anchored / detached for the rest of the round
+    pcall(function() p.Anchored = false end)
+    pcall(function() p.CanCollide = false end)
+    pcall(function() p.CanTouch = true end)
+    pcall(function() p.CanQuery = true end)
+    pcall(function() p.LocalTransparencyModifier = 0 end)
+    if snap then
+        if snap.size then pcall(function() p.Size = snap.size end) end
+        if snap.transparency then pcall(function() p.Transparency = snap.transparency end) end
+        if snap.massless ~= nil then pcall(function() p.Massless = snap.massless end) end
+    end
+    setJoints(p, true)
+end
+
+-- Runs fn(nape, snapshot, titanAddr) for every tracked titan still alive, via FRESH references.
+-- Tracked titans that did not turn up are forgotten untouched.
+local function forEachTrackedNape(fn)
+    if next(TrackedTitans) == nil then return end
+    local live = {}
+    for _, t in ipairs(liveTitans()) do
+        local tk = addrOf(t)
+        local nk = TrackedTitans[tk]
+        if nk then
+            live[tk] = true
+            local nape = napeOf(t)
+            if nape and addrOf(nape) == nk then fn(nape, NapeOriginals[nk], tk) end
+        end
+    end
+    for tk in pairs(TrackedTitans) do
+        if not live[tk] then forgetTitan(tk) end
+    end
+end
+
+local function shrinkTracked()
+    forEachTrackedNape(function(nape, snap) setTiny(nape, snap) end)
+end
+
+local function swingPass(myPos)
+    local range = NapeFollowRange
+    local size = math.max(20, range / 2)
+    local clamp = math.max(15, range * 0.45)
+
+    -- Freeze the sort keys BEFORE sorting. Reading live positions inside the
+    -- comparator lets a titan move or despawn mid-sort, which breaks the
+    -- ordering contract and takes the client with it.
+    local scored = {}
+    for _, t in ipairs(liveTitans()) do
+        local tk = addrOf(t)
+        if Candidates[tk] then
+            local p = getTitanPos(t)
+            if p then
+                local d = (myPos - p).Magnitude
+                if d <= range then
+                    scored[#scored + 1] = { titan = t, tk = tk, pos = p, d = d }
+                end
+            end
+        end
+    end
+    table.sort(scored, function(a, b) return a.d < b.d end)
+
+    local hit = 0
+    for i = 1, #scored do
+        local e = scored[i]
+        local nape = napeOf(e.titan)
+        local nk = nape and addrOf(nape) or ""
+        if nk ~= "" then
+            -- a titan whose address now belongs to a different nape must not reuse the old snapshot
+            local prev = TrackedTitans[e.tk]
+            if prev and prev ~= nk then NapeOriginals[prev] = nil end
+            TrackedTitans[e.tk] = nk
+
+            local delta = myPos - e.pos
+            if delta.Magnitude > clamp then delta = delta.Unit * clamp end
+            if Features.ExtendNape then
+                setBig(nape, nk, size, e.pos + delta)
+            else
+                setTiny(nape, NapeOriginals[nk])
+            end
+            hit = hit + 1
+            if hit >= MAX_NAPES then break end
+        end
+    end
+end
+
+local function restoreNapeFollow()
+    if Pins.NapeFollow then
+        pcall(function() Pins.NapeFollow:Disconnect() end)
+        Pins.NapeFollow = nil
+    end
+    forEachTrackedNape(function(nape, snap) pcall(restoreOneNape, nape, snap) end)
+    TrackedTitans, NapeOriginals, Candidates = {}, {}, {}
+end
+
+local function applyNapeFollow()
+    restoreNapeFollow()
+    local swingUntil = 0
+    local passAccum, sweepAccum = 0, 99
+    local swingAccum, swingAttr = 0, false
+    local wasTouchable = false
+
+    local function tick(dt)
+        -- IsSwinging at 20Hz; M1 is free to read (executor-local) so it stays per-frame and
+        -- gives the swing its head start.
+        swingAccum = swingAccum + dt
+        if swingAccum >= 0.05 then
+            swingAccum = 0
+            swingAttr = false
+            pcall(function()
+                local char = LocalPlayer.Character
+                if char and char:GetAttribute("IsSwinging") then swingAttr = true end
+            end)
+        end
+        local active = swingAttr
+        if not active then
+            local ok, down = pcall(ismouse1pressed)
+            active = ok and down or false
+        end
+        if active then swingUntil = os.clock() + 0.4 end
+        local touchable = os.clock() < swingUntil
+
+        local rising = touchable and not wasTouchable
+        local falling = wasTouchable and not touchable
+        wasTouchable = touchable
+
+        -- swing just ended: shrink what we extended, once, then idle costs nothing
+        if falling then
+            passAccum = 0
+            shrinkTracked()
+            return
+        end
+        if not touchable then return end
+
+        passAccum = passAccum + dt
+        sweepAccum = sweepAccum + dt
+        if not rising and passAccum < 0.04 then return end
+        passAccum = 0
+
+        local myPos = myPosition()
+        if not myPos then return end
+        if rising or sweepAccum >= 0.5 then
+            sweepAccum = 0
+            sweepCandidates(myPos)
+        end
+        swingPass(myPos)
+    end
+
+    Pins.NapeFollow = RunService.Heartbeat:Connect(function(dt)
+        if not Features.NapeFollow then return end
+        pcall(tick, dt or 0.016)
+    end)
+end
+
+-- ============================================================
+-- TITAN ANTI-HITBOX (NoGrab + NoBite only)
+-- ============================================================
+
+local TITAN_TINY = Vector3.new(0.01, 0.01, 0.01)
+
+-- HitboxOriginals[partAddr] = { size = <original Vector3 or nil>, name = <lowercase name> }
+local HitboxOriginals = {}
+
+local function shouldDisableHitbox(lname)
+    if (lname == "leftgrab" or lname == "rightgrab") and Features.NoGrab then return true end
+    if lname == "bite" and Features.NoBite then return true end
+    return false
+end
+
+-- One pass over every LIVE titan: shrinks the hitboxes whose toggle is on, puts back the ones whose
+-- toggle went off, and forgets (without touching) any part whose titan has gone. This one function
+-- covers apply, toggle-off restore and pruning, so nothing ever reaches through a stored reference.
+local function syncTitans()
+    local seen = {}
+    for _, titan in ipairs(liveTitans()) do
+        local ok, parts = pcall(function()
+            local hb = titan:FindFirstChild("Hitboxes")
+            return hb and hb:GetChildren() or nil
+        end)
+        if ok and parts then
+            for _, part in ipairs(parts) do
+                local okN, name = pcall(function() return part.Name end)
+                local lname = okN and string.lower(name or "") or ""
+                if lname == "leftgrab" or lname == "rightgrab" or lname == "bite" then
+                    local k = addrOf(part)
+                    if k ~= "" then
+                        seen[k] = true
+                        local entry = HitboxOriginals[k]
+                        if entry and entry.name ~= lname then   -- recycled address
+                            HitboxOriginals[k] = nil
+                            entry = nil
+                        end
+                        if shouldDisableHitbox(lname) then
+                            if not entry then
+                                local okS, sz = pcall(function() return part.Size end)
+                                -- already tiny (left over from a crashed run) -> nothing real to restore
+                                if okS and sz and sz.X <= 0.02 then sz = nil end
+                                HitboxOriginals[k] = { size = (okS and sz) or nil, name = lname }
+                            end
+                            pcall(function() part.Size = TITAN_TINY end)
+                        elseif entry then
+                            if entry.size then pcall(function() part.Size = entry.size end) end
+                            HitboxOriginals[k] = nil
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for k in pairs(HitboxOriginals) do
+        if not seen[k] then HitboxOriginals[k] = nil end
+    end
+end
+
+local function startTitanRefresh()
+    if Pins.AntiTitan then return end
+    local accum = 0
+    Pins.AntiTitan = RunService.Heartbeat:Connect(function(dt)
+        if not (Features.NoGrab or Features.NoBite) then return end
+        accum = accum + (dt or 0.016)
+        if accum < 0.5 then return end
+        accum = 0
+        pcall(syncTitans)
+    end)
+end
+
+local function stopTitanRefresh()
+    if Pins.AntiTitan then
+        pcall(function() Pins.AntiTitan:Disconnect() end)
+        Pins.AntiTitan = nil
+    end
+end
+
+-- ============================================================
+-- AUTO PIN BUFFS
+-- ============================================================
+
+-- Game values captured ONCE, immediately before our first write.
+-- nil entry  ->  the attribute did not exist at that point.
+local OriginalBuffs = nil
+
+-- Per-key pin state:
+--   LastWritten[key] = <value>   -> currently pinning that value every cycle
+--   LastWritten[key] = RELEASED  -> attribute handed back to the game; do not
+--                                   write it again (except unload skips it too)
+--   LastWritten[key] = nil       -> never acted on yet
+local RELEASED = {}
+local LastWritten = {}
+
+local function captureOriginalBuffs()
+    if OriginalBuffs then return end
+    local ci = LocalPlayer:FindFirstChild("ClientInformation")
+    if not ci then return end
+    local snap = {}
+    for key in pairs(BuffsState) do
+        local ok, v = pcall(function() return ci:GetAttribute(key) end)
+        snap[key] = ok and v or nil
+    end
+    OriginalBuffs = snap
+end
+
+local function pinAllBuffsOnce()
+    local ci = LocalPlayer:FindFirstChild("ClientInformation")
+    if not ci then return 0 end
+    captureOriginalBuffs()   -- snapshot game values before our first write
+
+    local n = 0
+    for key, b in pairs(BuffsState) do
+        local v = b.target
+        if v == nil then
+            -- Released tier: write the captured game value exactly once on the
+            -- transition out of a pinned tier (undoing the Sweaty pin), then
+            -- never touch the attribute again. If the game raises the cap
+            -- afterwards, we don't fight it.
+            if LastWritten[key] ~= RELEASED then
+                local orig = OriginalBuffs and OriginalBuffs[key] or nil
+                if pcall(function() ci:SetAttribute(key, orig) end) then
+                    n = n + 1
+                end
+                LastWritten[key] = RELEASED
+            end
+        else
+            -- Pinned tier: write every cycle, same as before, so the game
+            -- can't silently reset the value between cycles.
+            if pcall(function() ci:SetAttribute(key, v) end) then
+                n = n + 1
+            end
+            LastWritten[key] = v
+        end
+    end
+    return n
+end
+
+local function restoreOriginalBuffs()
+    if not OriginalBuffs then return end
+    local ci = LocalPlayer:FindFirstChild("ClientInformation")
+    if not ci then return end
+    for key, v in pairs(OriginalBuffs) do
+        -- Skip attributes we've handed back to the game — writing the original
+        -- on unload would fight whatever the game decided to do with them.
+        if LastWritten[key] ~= RELEASED then
+            pcall(function() ci:SetAttribute(key, v) end)
+        end
+    end
+end
+
+local function restoreAutoPin()
+    if Pins.AutoPin then
+        pcall(function() Pins.AutoPin:Disconnect() end)
+        Pins.AutoPin = nil
+    end
+end
+
+local function applyAutoPin()
+    restoreAutoPin()
+    local accum = 0
+    pcall(pinAllBuffsOnce)
+    Pins.AutoPin = RunService.Heartbeat:Connect(function(dt)
+        if not Features.AutoPin then return end
+        accum = accum + (dt or 0.016)
+        if accum < (AutoPinEvery or 5) then return end
+        accum = 0
+        pcall(pinAllBuffsOnce)
+    end)
+end
+
+-- ============================================================
+-- TIER PRESETS (F1/F2/F3) - values live in TIER_PRESETS at the top of the file
+-- ============================================================
+
+local function applyPreset(name)
+    local cfg = TIER_PRESETS[name]
+    if not cfg then return end
+    BuffsState.HookRange.target       = cfg.HookRange
+    BuffsState.OdmHookVeloGain.target = cfg.OdmHookVeloGain
+    BuffsState.OdmPassiveVeloGain.target = cfg.OdmPassiveVeloGain
+    BuffsState.GasConservation.target = cfg.GasConservation
+    BuffsState.OdmVeloCap.target      = cfg.OdmVeloCap
+    pinAllBuffsOnce()
+    toast("Tier " .. name .. " - Pinned")
+end
+
+-- ============================================================
+-- UNLOAD
+-- ============================================================
+
+local function UnloadScript()
+    restoreAutoPin()
+    stopTitanRefresh()
+    Features.NoGrab, Features.NoBite = false, false
+    pcall(syncTitans)          -- with both off, this puts every live hitbox back
+    restoreNapeFollow()
+    -- Restore the game's original buff values for anything we're still pinning
+    -- (released attributes are skipped inside restoreOriginalBuffs).
+    restoreOriginalBuffs()
+    _G.VERFALL_MINI = nil
+end
+
+_G.VERFALL_MINI = { unload = UnloadScript, session = SESSION }
+
+-- ============================================================
+-- STARTUP
+-- ============================================================
+
+pcall(syncTitans)
+startTitanRefresh()
+applyAutoPin()
+
+print("[Verfall Minimal] Started: Tier 1 + NoGrab + NoBite + Nape Extender (F5)")
+toast("Online - F1/F2/F3: Tiers | F4: NoGrab | F5: Nape | F6: Toggle All")
+
+-- ============================================================
+-- HOTKEYS (one thread polls all six)
+-- ============================================================
+
+local allOn = true
+
+local function toggleNape()
+    Features.NapeFollow = not Features.NapeFollow
+    if Features.NapeFollow then
+        applyNapeFollow()
+        toast("Nape Extender: ON")
+    else
+        restoreNapeFollow()
+        toast("Nape Extender: OFF")
+    end
+end
+
+local function toggleNoGrab()
+    Features.NoGrab = not Features.NoGrab
+    pcall(syncTitans)   -- shrinks grab hitboxes when on, puts them back when off
+    toast(Features.NoGrab and "NoGrab: ON" or "NoGrab: OFF")
+end
+
+local function toggleAll()
+    allOn = not allOn
+    if allOn then
+        Features.NoGrab = true
+        Features.NoBite = true
+        Features.AutoPin = true
+        pcall(syncTitans)
+        startTitanRefresh()
+        applyAutoPin()
+        toast("All Features: ON")
+    else
+        Features.NoGrab = false
+        Features.NoBite = false
+        Features.AutoPin = false
+        Features.NapeFollow = false
+        restoreAutoPin()
+        stopTitanRefresh()
+        pcall(syncTitans)
+        restoreNapeFollow()
+        toast("All Features: OFF")
+    end
+end
+
+local HOTKEYS = {
+    { code = 0x70, fn = function() applyPreset("1 (Subtle)")   end },
+    { code = 0x71, fn = function() applyPreset("2 (Balanced)") end },
+    { code = 0x72, fn = function() applyPreset("3 (Sweaty)")   end },
+    { code = 0x73, fn = toggleNoGrab },
+    { code = 0x74, fn = toggleNape },
+    { code = 0x75, fn = toggleAll },
+}
+
+task.spawn(function()
+    local ready = false
+    local wasDown = {}
+    while running() do
+        local anyDown = false
+        for _, k in ipairs(HOTKEYS) do
+            local ok, down = pcall(iskeypressed, k.code)
+            down = (ok and down) or false
+            if down then anyDown = true end
+            if ready and down and not wasDown[k.code] then
+                pcall(k.fn)
+            end
+            wasDown[k.code] = down
+        end
+        if not ready and not anyDown then ready = true end
+        task.wait(0.05)
+    end
+end)
