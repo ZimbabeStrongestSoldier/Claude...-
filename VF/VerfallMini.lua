@@ -463,6 +463,40 @@ local function syncTitans()
     end
 end
 
+-- What the titans' grab hitboxes REALLY look like right now (reads only).
+-- Returns: titans that have grab hitboxes, how many have ALL of them shrunk, how many have ANY shrunk,
+-- and the set of part addresses looked at. `only` (such a set) limits it to those parts, so a titan
+-- that spawned since can't skew a later check. Addresses only - no instance is kept (see header).
+local function grabState(only)
+    local total, all, any, keys = 0, 0, 0, {}
+    for _, titan in ipairs(liveTitans()) do
+        local parts, small, found = 0, 0, {}
+        local ok = pcall(function()
+            local hb = titan:FindFirstChild("Hitboxes")
+            if not hb then return end
+            for _, part in ipairs(hb:GetChildren()) do
+                local lname = string.lower(part.Name)
+                if lname == "leftgrab" or lname == "rightgrab" then
+                    local k = addrOf(part)
+                    if k ~= "" and (only == nil or only[k]) then
+                        local isSmall = part.Size.X <= 0.02
+                        parts = parts + 1
+                        found[k] = true
+                        if isSmall then small = small + 1 end
+                    end
+                end
+            end
+        end)
+        if ok and parts > 0 then
+            total = total + 1
+            if small == parts then all = all + 1 end
+            if small > 0 then any = any + 1 end
+            for k in pairs(found) do keys[k] = true end
+        end
+    end
+    return total, all, any, keys
+end
+
 local function startTitanRefresh()
     if Pins.AntiTitan then return end
     local accum = 0
@@ -799,10 +833,56 @@ local function toggleNape()
     end
 end
 
-local function toggleNoGrab()
-    Features.NoGrab = not Features.NoGrab
+-- The refresh loop has to be running whenever NoGrab is on: F6 (all off) stops it, and F4 used to
+-- turn NoGrab back on without it, so it said ON while titans that spawned later were never shrunk.
+local function setNoGrab(on)
+    Features.NoGrab = on
+    if on then startTitanRefresh() end
     pcall(syncTitans)   -- shrinks grab hitboxes when on, puts them back when off
-    toast(Features.NoGrab and "NoGrab: ON" or "NoGrab: OFF")
+end
+
+-- The NoGrab message is read back from the titans, not from the setting. The wait gives the game time
+-- to undo the change if it's going to. Only hitboxes that were there at the press are checked. A newer
+-- press (or an unload) cancels an older check, so messages can't arrive out of order.
+local grabReport = 0
+local function reportNoGrab()
+    grabReport = grabReport + 1
+    local id, on = grabReport, Features.NoGrab
+    local _, _, _, keys = grabState()
+    task.spawn(function()
+        task.wait(0.3)
+        if id ~= grabReport or Features.NoGrab ~= on or not running() then return end
+        local total, all, any = grabState(keys)
+        local label = on and "NoGrab: ON" or "NoGrab: OFF"
+        if total == 0 then
+            toast(label .. " (no titans to check)")
+        elseif on and all < total then
+            toast(string.format("%s, but %d of %d titans NOT shrunk", label, total - all, total))
+        elseif not on and any > 0 then
+            toast(string.format("%s, but %d of %d titans STILL shrunk", label, any, total))
+        else
+            toast(label)
+        end
+    end)
+end
+
+-- First press: go by what the titans show, not by what the setting says. All shrunk = it's on, so
+-- turn it off; otherwise turn it on. If NoGrab is meant to be on, titans that spawned in the last half
+-- second are shrunk first, or one of them would make it look off. No titans = trust the setting.
+-- After that first check, each press just alternates.
+local grabChecked = false
+local function toggleNoGrab()
+    local isOn = Features.NoGrab
+    if not grabChecked then
+        if isOn then pcall(syncTitans) end
+        local total, all = grabState()
+        if total > 0 then
+            grabChecked = true
+            isOn = all == total
+        end
+    end
+    setNoGrab(not isOn)
+    reportNoGrab()
 end
 
 local function toggleAll()
@@ -841,6 +921,7 @@ local HOTKEYS = {
 task.spawn(function()
     local ready = false
     local wasDown = {}
+    local lastFire = {}                   -- tap keys: a second press within 0.2 s is ignored (flicker)
     local heldSince, holdFired = {}, {}   -- hold keys: when the press started, and whether it fired
     while running() do
         local anyDown = false
@@ -857,7 +938,9 @@ task.spawn(function()
                         pcall(k.fn)
                     end
                 end
-            elseif ready and down and not wasDown[k.code] then
+            elseif ready and down and not wasDown[k.code]
+                and os.clock() - (lastFire[k.code] or -1) >= 0.2 then
+                lastFire[k.code] = os.clock()
                 pcall(k.fn)
             end
             wasDown[k.code] = down
