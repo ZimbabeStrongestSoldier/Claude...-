@@ -1138,6 +1138,29 @@ local function applyConfig(cfg, live)
 end
 
 -- ============================================================
+-- RUNNING SIGNAL  (for the scroll wheel AutoHotkey script)
+-- ============================================================
+-- Matcha can't start programs, so the AutoHotkey script stays open and watches this file instead. It only
+-- works while the file keeps being updated. That stops by itself when Matcha closes or crashes, and
+-- unloading deletes the file. Nothing is written outside Verfall.
+local SIGNAL_FILE = "VF/running.txt"
+local VERFALL_GAME_ID = "9725211000"
+
+local function sendSignal()
+    pcall(function()
+        if tostring(game.GameId) ~= VERFALL_GAME_ID then return end
+        if not isfolder("VF") then makefolder("VF") end
+        writefile(SIGNAL_FILE, tostring(os.time()))
+    end)
+end
+
+local function clearSignal()
+    pcall(function()
+        if isfile(SIGNAL_FILE) then delfile(SIGNAL_FILE) end
+    end)
+end
+
+-- ============================================================
 -- UNLOAD
 -- ============================================================
 
@@ -1152,6 +1175,7 @@ local function UnloadScript()
     restoreOriginalBuffs()
     gbDestroy()
     _G.VERFALL_MINI = nil
+    clearSignal()              -- last, so this copy's signal loop can't write the file again
 end
 
 _G.VERFALL_MINI = { unload = UnloadScript, session = SESSION }
@@ -1181,6 +1205,14 @@ task.spawn(function()
         elseif bad then
             toast("Couldn't read the settings file - keeping your last settings")
         end
+    end
+end)
+
+-- Signal loop: the scroll wheel script turns off about 5 seconds after this stops
+task.spawn(function()
+    while running() do
+        sendSignal()
+        task.wait(2)
     end
 end)
 
