@@ -33,10 +33,13 @@
 -- unloaded the other). An old copy of this script is still detected and unloaded. For a fully
 -- clean start after the crashy version, rejoin before running this.
 --
--- Tuning: TIER_PRESETS (per-tier buff values, right below), NapeFollowRange, AutoPinEvery.
+-- Settings: the Verfall Settings app writes VF/config.json in Matcha's workspace. It is read at load and
+-- checked once a second, so a save applies without re-injecting. No file, or an unreadable one, means
+-- the defaults in this script / your last good settings. Every value is range-checked.
+-- The keys above are the defaults. Hotkeys only work while Roblox is the active window.
 
 -- ============================================================
--- TIER PRESETS (F1/F2/F3)  -  edit these to tune each tier up or down
+-- TIERS  -  defaults; the settings app overrides them
 -- ============================================================
 --   HookRange           hook reach in studs
 --   OdmHookVeloGain     speed gained while hooked
@@ -45,15 +48,13 @@
 --   OdmVeloCap = nil  ->  hand the cap back to the game (write captured
 --                         original once, then leave it alone)
 --   OdmVeloCap = <n>  ->  pin cap to n (overrides game every cycle)
-local TIER_PRESETS = {
-    ["1 (Subtle)"]   = { HookRange = 150, OdmHookVeloGain = 4, OdmPassiveVeloGain = 3, GasConservation = 0.5, OdmVeloCap = nil },
-    ["2 (Balanced)"] = { HookRange = 200, OdmHookVeloGain = 4, OdmPassiveVeloGain = 3, GasConservation = 0.7, OdmVeloCap = nil },
-    ["3 (Sweaty)"]   = { HookRange = 200, OdmHookVeloGain = 5, OdmPassiveVeloGain = 3, GasConservation = 1,   OdmVeloCap = 1   },
+-- startup = pinned from the moment the script loads, until you pick a tier (NOT the same as t1).
+local TIERS = {
+    startup = { name = "Startup",  HookRange = 150, OdmHookVeloGain = 3, OdmPassiveVeloGain = 3, GasConservation = 0.6, OdmVeloCap = nil },
+    t1      = { name = "Subtle",   HookRange = 150, OdmHookVeloGain = 4, OdmPassiveVeloGain = 3, GasConservation = 0.5, OdmVeloCap = nil },
+    t2      = { name = "Balanced", HookRange = 200, OdmHookVeloGain = 4, OdmPassiveVeloGain = 3, GasConservation = 0.7, OdmVeloCap = nil },
+    t3      = { name = "Sweaty",   HookRange = 200, OdmHookVeloGain = 5, OdmPassiveVeloGain = 3, GasConservation = 1,   OdmVeloCap = 1   },
 }
-
--- Values pinned from the moment the script loads, until you press F1/F2/F3.
--- (These are NOT the same as Tier 1.)
-local STARTUP_BUFFS = { HookRange = 150, OdmHookVeloGain = 3, OdmPassiveVeloGain = 3, GasConservation = 0.6, OdmVeloCap = nil }
 
 if _G.VERFALL and _G.VERFALL.session and _G.VERFALL.unload then pcall(_G.VERFALL.unload) end
 if _G.VERFALL_MINI and _G.VERFALL_MINI.unload then pcall(_G.VERFALL_MINI.unload) end
@@ -145,11 +146,11 @@ end
 -- target ~= nil  ->  pin this value every cycle
 -- target == nil  ->  hand the attribute back to the game (write original once)
 local BuffsState = {
-    HookRange          = { target = STARTUP_BUFFS.HookRange },
-    GasConservation    = { target = STARTUP_BUFFS.GasConservation },
-    OdmHookVeloGain    = { target = STARTUP_BUFFS.OdmHookVeloGain },
-    OdmPassiveVeloGain = { target = STARTUP_BUFFS.OdmPassiveVeloGain },
-    OdmVeloCap         = { target = STARTUP_BUFFS.OdmVeloCap },
+    HookRange          = { target = TIERS.startup.HookRange },
+    GasConservation    = { target = TIERS.startup.GasConservation },
+    OdmHookVeloGain    = { target = TIERS.startup.OdmHookVeloGain },
+    OdmPassiveVeloGain = { target = TIERS.startup.OdmPassiveVeloGain },
+    OdmVeloCap         = { target = TIERS.startup.OdmVeloCap },
 }
 
 local Pins = {
@@ -631,6 +632,7 @@ local GasBar = { on = true, gear = nil, bonus = 0, checkAt = -1, els = nil,
     px = nil, py = nil,                  -- your position (top-left of the bar); nil = default spot
     drag = nil, wasDown = false }        -- drag = { ox, oy } while Shift-dragging
 local GB_W, GB_H = 260, 14
+local GB_AMBER, GB_RED = 50, 20          -- percent: at or below these the bar turns amber / red
 local GB_FILE = "VerfallMini_GasBar.txt"  -- "x,y", written when a drag ends, read at load
 local gbMouse = LocalPlayer:GetMouse()
 
@@ -742,8 +744,8 @@ local function gbTick()
     local y = GasBar.py or math.floor(vh - 200)
     pcall(gbDrag, x, y, vw, vh)
     x, y = math.floor(GasBar.px or x), math.floor(GasBar.py or y)
-    local col = frac > 0.5 and Color3.fromRGB(80, 220, 120)
-        or frac > 0.2 and Color3.fromRGB(240, 180, 60) or Color3.fromRGB(235, 70, 60)
+    local col = frac * 100 <= GB_RED and Color3.fromRGB(235, 70, 60)
+        or frac * 100 <= GB_AMBER and Color3.fromRGB(240, 180, 60) or Color3.fromRGB(80, 220, 120)
 
     local e = gbMake()
     if not (e.bg and e.fill and e.edge and e.text) then return end
@@ -762,62 +764,30 @@ local function toggleGasBar()
 end
 
 -- ============================================================
--- TIER PRESETS (F1/F2/F3) - values live in TIER_PRESETS at the top of the file
+-- APPLYING A TIER (values live in TIERS at the top of the file)
 -- ============================================================
 
-local function applyPreset(name)
-    local cfg = TIER_PRESETS[name]
-    if not cfg then return end
-    BuffsState.HookRange.target       = cfg.HookRange
-    BuffsState.OdmHookVeloGain.target = cfg.OdmHookVeloGain
-    BuffsState.OdmPassiveVeloGain.target = cfg.OdmPassiveVeloGain
-    BuffsState.GasConservation.target = cfg.GasConservation
-    BuffsState.OdmVeloCap.target      = cfg.OdmVeloCap
+local activeTier = "startup"
+
+local function setTargets(t)
+    BuffsState.HookRange.target          = t.HookRange
+    BuffsState.OdmHookVeloGain.target    = t.OdmHookVeloGain
+    BuffsState.OdmPassiveVeloGain.target = t.OdmPassiveVeloGain
+    BuffsState.GasConservation.target    = t.GasConservation
+    BuffsState.OdmVeloCap.target         = t.OdmVeloCap
+end
+
+local function applyPreset(id)
+    local t = TIERS[id]
+    if not t then return end
+    activeTier = id
+    setTargets(t)
     pinAllBuffsOnce()
-    toast("Tier " .. name .. " - Pinned")
+    toast("Tier " .. string.sub(id, 2) .. " (" .. t.name .. ") - Pinned")
 end
 
 -- ============================================================
--- UNLOAD
--- ============================================================
-
-local function UnloadScript()
-    restoreAutoPin()
-    stopTitanRefresh()
-    Features.NoGrab, Features.NoBite = false, false
-    pcall(syncTitans)          -- with both off, this puts every live hitbox back
-    restoreNapeFollow()
-    -- Restore the game's original buff values for anything we're still pinning
-    -- (released attributes are skipped inside restoreOriginalBuffs).
-    restoreOriginalBuffs()
-    gbDestroy()
-    _G.VERFALL_MINI = nil
-end
-
-_G.VERFALL_MINI = { unload = UnloadScript, session = SESSION }
-
--- ============================================================
--- STARTUP
--- ============================================================
-
-pcall(syncTitans)
-startTitanRefresh()
-applyAutoPin()
--- Gas Bar loop: started here, after _G.VERFALL_MINI is set, or running() would end it at once
-task.spawn(function()
-    while running() do
-        if GasBar.on then pcall(gbTick) end
-        -- 10 Hz normally; smooth (~100 Hz) only while Shift is held, so dragging follows the mouse
-        if GasBar.on and (GasBar.drag or gbShift()) then task.wait(0.01) else task.wait(0.1) end
-    end
-    gbDestroy()
-end)
-
-print("[Verfall Minimal] Started: Tier 1 + NoGrab + NoBite + Nape Extender (F5)")
-toast("Online - F1/F2/F3: Tiers | F4: NoGrab | F5: Nape | F6: Toggle All | Hold F7: Gas Bar")
-
--- ============================================================
--- HOTKEYS (one thread polls all six)
+-- ACTIONS + HOTKEYS
 -- ============================================================
 
 local allOn = true
@@ -908,15 +878,232 @@ local function toggleAll()
     end
 end
 
+-- key = the name shown in messages, code = its Windows key code, hold = must be held for HOLD_TIME.
+-- These are the defaults; the settings app can change all three.
+local HOLD_TIME = 0.6
+local keysChanged = false   -- tells the hotkey thread to start fresh after a rebind
 local HOTKEYS = {
-    { code = 0x70, fn = function() applyPreset("1 (Subtle)")   end },
-    { code = 0x71, fn = function() applyPreset("2 (Balanced)") end },
-    { code = 0x72, fn = function() applyPreset("3 (Sweaty)")   end },
-    { code = 0x73, fn = toggleNoGrab },
-    { code = 0x74, fn = toggleNape },
-    { code = 0x75, fn = toggleAll },
-    { code = 0x76, fn = toggleGasBar, hold = 0.6 },   -- F7 must be HELD, so a stray tap can't hide the bar
+    { id = "t1",     key = "F1", code = 0x70, hold = false, fn = function() applyPreset("t1") end },
+    { id = "t2",     key = "F2", code = 0x71, hold = false, fn = function() applyPreset("t2") end },
+    { id = "t3",     key = "F3", code = 0x72, hold = false, fn = function() applyPreset("t3") end },
+    { id = "noGrab", key = "F4", code = 0x73, hold = false, fn = toggleNoGrab },
+    { id = "nape",   key = "F5", code = 0x74, hold = false, fn = toggleNape },
+    { id = "all",    key = "F6", code = 0x75, hold = false, fn = toggleAll },
+    { id = "gas",    key = "F7", code = 0x76, hold = true,  fn = toggleGasBar },  -- held, so a stray tap can't hide the bar
 }
+
+local function keyName(id)
+    for _, k in ipairs(HOTKEYS) do
+        if k.id == id then return (k.hold and "Hold " or "") .. k.key end
+    end
+    return "?"
+end
+
+-- ============================================================
+-- SETTINGS FILE (VF/config.json, written by the Verfall Settings app)
+-- ============================================================
+
+local CONFIG_FILE = "VF/config.json"
+local configText = nil      -- the last text looked at, good or bad, so it's only decoded when it changes
+
+-- Returns the decoded settings when the file is new and valid. Second value: true if it's new but bad.
+-- The type checks matter: Matcha's pcall can report success on a failure.
+local function readConfig()
+    local text
+    pcall(function()
+        if isfile(CONFIG_FILE) then text = readfile(CONFIG_FILE) end
+    end)
+    if type(text) ~= "string" or text == configText then return nil, false end
+    configText = text
+    if not (string.match(text, "^%s*{") and string.match(text, "}%s*$")) then return nil, true end
+    local cfg
+    pcall(function() cfg = game:GetService("HttpService"):JSONDecode(text) end)
+    if type(cfg) ~= "table" then return nil, true end
+    return cfg, false
+end
+
+-- Each picker returns the old value when the setting is missing, the wrong type or not a real number.
+local function pickTable(t, k)
+    if type(t) == "table" and type(t[k]) == "table" then return t[k] end
+    return {}
+end
+local function pickNum(t, k, lo, hi, old)
+    local v = t[k]
+    if type(v) ~= "number" or v ~= v then return old end
+    return math.clamp(v, lo, hi)
+end
+local function pickBool(t, k, old)
+    if type(t[k]) == "boolean" then return t[k] end
+    return old
+end
+local function pickText(t, k, old)
+    if type(t[k]) ~= "string" then return old end
+    local v = string.match(t[k], "^%s*(.-)%s*$")
+    if v == "" or #v > 48 then return old end
+    return v
+end
+
+local function tierText(t)
+    return table.concat({ tostring(t.HookRange), tostring(t.OdmHookVeloGain), tostring(t.OdmPassiveVeloGain),
+        tostring(t.GasConservation), tostring(t.OdmVeloCap) }, "|")
+end
+
+-- The on/off settings. When one CHANGES in the file it's switched right away. The others are left
+-- alone, so saving something else doesn't undo what you switched in game with a key.
+local START = { noGrab = true, noBite = true, autoPin = true, nape = false, gas = true }
+local SWITCH = {
+    noGrab = function(v)
+        if Features.NoGrab ~= v then setNoGrab(v); reportNoGrab() end
+    end,
+    noBite = function(v)
+        Features.NoBite = v
+        if v then startTitanRefresh() end
+        pcall(syncTitans)
+    end,
+    autoPin = function(v)
+        Features.AutoPin = v
+        if v then applyAutoPin() else restoreAutoPin() end
+    end,
+    nape = function(v) if Features.NapeFollow ~= v then toggleNape() end end,
+    gas = function(v) if GasBar.on ~= v then toggleGasBar() end end,
+}
+
+-- live = false at load (nothing is running yet: only set the values), true for a save while running
+local function applyConfig(cfg, live)
+    -- tiers
+    local before = tierText(TIERS[activeTier])
+    local tiers = pickTable(cfg, "tiers")
+    for id, t in pairs(TIERS) do
+        local c = pickTable(tiers, id)
+        if id ~= "startup" then t.name = pickText(c, "name", t.name) end
+        t.HookRange          = pickNum(c, "HookRange", 0, 500, t.HookRange)
+        t.OdmHookVeloGain    = pickNum(c, "OdmHookVeloGain", 0, 20, t.OdmHookVeloGain)
+        t.OdmPassiveVeloGain = pickNum(c, "OdmPassiveVeloGain", 0, 20, t.OdmPassiveVeloGain)
+        t.GasConservation    = pickNum(c, "GasConservation", 0, 2, t.GasConservation)
+        if pickBool(c, "gameCap", t.OdmVeloCap == nil) then
+            t.OdmVeloCap = nil
+        else
+            t.OdmVeloCap = pickNum(c, "OdmVeloCap", 0, 20, t.OdmVeloCap or 1)
+        end
+    end
+    if not live or tierText(TIERS[activeTier]) ~= before then
+        setTargets(TIERS[activeTier])
+        if live and allOn then pcall(pinAllBuffsOnce) end   -- not while F6 has everything off
+    end
+
+    -- numbers
+    local f, n, g = pickTable(cfg, "features"), pickTable(cfg, "nape"), pickTable(cfg, "gas")
+    AutoPinEvery        = pickNum(f, "pinEvery", 1, 30, AutoPinEvery)
+    Features.ExtendNape = pickBool(n, "extend", Features.ExtendNape)
+    NapeFollowRange     = pickNum(n, "range", 30, 900, NapeFollowRange)
+    MAX_NAPES           = math.floor(pickNum(n, "max", 1, 20, MAX_NAPES))
+    SWEEP_MARGIN        = pickNum(n, "margin", 0, 500, SWEEP_MARGIN)
+    GB_W                = math.floor(pickNum(g, "width", 120, 500, GB_W))
+    GB_H                = math.floor(pickNum(g, "height", 6, 40, GB_H))
+    GB_AMBER            = pickNum(g, "amber", 1, 100, GB_AMBER)
+    GB_RED              = pickNum(g, "red", 0, 99, GB_RED)
+
+    -- keys
+    local keys = pickTable(cfg, "keys")
+    HOLD_TIME = pickNum(keys, "holdTime", 0.2, 2, HOLD_TIME)
+    for _, k in ipairs(HOTKEYS) do
+        local c = pickTable(keys, k.id)
+        local code = math.floor(pickNum(c, "code", 1, 254, k.code))
+        local hold = k.hold
+        if c.mode == "Hold" then hold = true elseif c.mode == "Tap" then hold = false end
+        k.key = pickText(c, "key", k.key)
+        if code ~= k.code or hold ~= k.hold then
+            k.code, k.hold = code, hold
+            keysChanged = true
+        end
+    end
+
+    -- on/offs
+    local want = {
+        noGrab  = pickBool(f, "noGrab", START.noGrab),
+        noBite  = pickBool(f, "noBite", START.noBite),
+        autoPin = pickBool(f, "autoPin", START.autoPin),
+        nape    = pickBool(n, "on", START.nape),
+        gas     = pickBool(g, "on", START.gas),
+    }
+    for name, v in pairs(want) do
+        if v ~= START[name] then
+            START[name] = v
+            if live then pcall(SWITCH[name], v) end
+        end
+    end
+    if not live then
+        Features.NoGrab, Features.NoBite, Features.AutoPin = START.noGrab, START.noBite, START.autoPin
+        Features.NapeFollow = START.nape
+        GasBar.on = START.gas
+    end
+end
+
+-- ============================================================
+-- UNLOAD
+-- ============================================================
+
+local function UnloadScript()
+    restoreAutoPin()
+    stopTitanRefresh()
+    Features.NoGrab, Features.NoBite = false, false
+    pcall(syncTitans)          -- with both off, this puts every live hitbox back
+    restoreNapeFollow()
+    -- Restore the game's original buff values for anything we're still pinning
+    -- (released attributes are skipped inside restoreOriginalBuffs).
+    restoreOriginalBuffs()
+    gbDestroy()
+    _G.VERFALL_MINI = nil
+end
+
+_G.VERFALL_MINI = { unload = UnloadScript, session = SESSION }
+
+-- ============================================================
+-- STARTUP
+-- ============================================================
+
+local savedCfg, badCfg = readConfig()
+if savedCfg then applyConfig(savedCfg, false) end
+
+pcall(syncTitans)
+startTitanRefresh()
+-- Auto Pin off still applies the Startup values once; it just doesn't keep re-applying them
+if Features.AutoPin then applyAutoPin() else pcall(pinAllBuffsOnce) end
+if Features.NapeFollow then applyNapeFollow() end
+
+-- Settings loop: a save in the app applies within about a second
+task.spawn(function()
+    while running() do
+        task.wait(1)
+        if not running() then break end
+        local cfg, bad = readConfig()
+        if cfg then
+            pcall(applyConfig, cfg, true)
+            toast("Settings updated")
+        elseif bad then
+            toast("Couldn't read the settings file - keeping your last settings")
+        end
+    end
+end)
+
+-- Gas Bar loop: started here, after _G.VERFALL_MINI is set, or running() would end it at once
+task.spawn(function()
+    while running() do
+        if GasBar.on then pcall(gbTick) end
+        -- 10 Hz normally; smooth (~100 Hz) only while Shift is held, so dragging follows the mouse
+        if GasBar.on and (GasBar.drag or gbShift()) then task.wait(0.01) else task.wait(0.1) end
+    end
+    gbDestroy()
+end)
+
+print("[Verfall Minimal] Started with " .. (savedCfg and "your saved settings" or "default settings"))
+if badCfg then toast("Couldn't read the settings file - using the defaults") end
+toast(string.format("Online - %s/%s/%s: Tiers | %s: NoGrab | %s: Nape | %s: Toggle All | %s: Gas Bar",
+    keyName("t1"), keyName("t2"), keyName("t3"), keyName("noGrab"), keyName("nape"), keyName("all"), keyName("gas")))
+
+-- ============================================================
+-- HOTKEY THREAD (one thread polls every key)
+-- ============================================================
 
 task.spawn(function()
     local ready = false
@@ -924,26 +1111,35 @@ task.spawn(function()
     local lastFire = {}                   -- tap keys: a second press within 0.2 s is ignored (flicker)
     local heldSince, holdFired = {}, {}   -- hold keys: when the press started, and whether it fired
     while running() do
-        local anyDown = false
+        -- iskeypressed reads the whole PC, not just Roblox: without this, typing in another window (or
+        -- picking a key in the settings app) would trigger actions. Coming back, or a rebind, waits for
+        -- every key to be let go first, so a key that's still held down doesn't fire.
+        local okF, focused = pcall(isrbxactive)
+        local active = not okF or focused ~= false
+        if keysChanged or not active then
+            keysChanged, ready = false, false
+            wasDown, heldSince, holdFired = {}, {}, {}
+        end
+        local anyDown = not active
         for _, k in ipairs(HOTKEYS) do
             local ok, down = pcall(iskeypressed, k.code)
-            down = (ok and down) or false
+            down = active and ok and down or false
             if down then anyDown = true end
             if k.hold then
-                -- fires ONCE when held for k.hold seconds; letting go re-arms it
+                -- fires ONCE when held for HOLD_TIME; letting go re-arms it
                 if ready and down then
-                    if not wasDown[k.code] then heldSince[k.code], holdFired[k.code] = os.clock(), false end
-                    if not holdFired[k.code] and os.clock() - (heldSince[k.code] or os.clock()) >= k.hold then
-                        holdFired[k.code] = true
+                    if not wasDown[k.id] then heldSince[k.id], holdFired[k.id] = os.clock(), false end
+                    if not holdFired[k.id] and os.clock() - (heldSince[k.id] or os.clock()) >= HOLD_TIME then
+                        holdFired[k.id] = true
                         pcall(k.fn)
                     end
                 end
-            elseif ready and down and not wasDown[k.code]
-                and os.clock() - (lastFire[k.code] or -1) >= 0.2 then
-                lastFire[k.code] = os.clock()
+            elseif ready and down and not wasDown[k.id]
+                and os.clock() - (lastFire[k.id] or -1) >= 0.2 then
+                lastFire[k.id] = os.clock()
                 pcall(k.fn)
             end
-            wasDown[k.code] = down
+            wasDown[k.id] = down
         end
         if not ready and not anyDown then ready = true end
         task.wait(0.05)
