@@ -36,15 +36,19 @@
 -- Settings: the Verfall Settings app writes VF/config.json in Matcha's workspace. It is read at load and
 -- checked once a second, so a save applies without re-injecting. No file, or an unreadable one, means
 -- the defaults in this script / your last good settings. Every value is range-checked.
--- The keys above are the defaults. Hotkeys only work while Roblox is the active window.
+-- The keys above are the defaults. Hotkeys only work while Roblox is the active window and Shift isn't
+-- held, so Roblox's own shortcuts (like Shift+F5) don't trigger them. Auto Pin keeps running either way.
 
 -- ============================================================
 -- TIERS  -  defaults; the settings app overrides them
 -- ============================================================
---   HookRange           hook reach in studs
---   OdmHookVeloGain     speed gained while hooked
---   OdmPassiveVeloGain  speed gained while not hooked
---   GasConservation     gas saving
+-- Formulas from the game's OdmClass (read 2026-11-30), before talents and buffs:
+--   HookRange           studs ADDED to the gear's own range
+--   OdmHookVeloGain     burst each time a hook lands: gear's burst * (1 + this) * (hook distance / total
+--                       range, 0.2 to 1) - so more HookRange means a smaller burst at the same distance
+--   OdmPassiveVeloGain  speed gained the whole time you're hooked: gear's gain * (1 + this)
+--   GasConservation     gas burn while hooked: gear's drain * (1 - this), down to 5% of it, and never
+--                       under 0.0035 a tick (60 ticks a second)
 --   OdmVeloCap = nil  ->  hand the cap back to the game (write captured
 --                         original once, then leave it alone)
 --   OdmVeloCap = <n>  ->  pin cap to n (overrides game every cycle)
@@ -613,7 +617,9 @@ end
 -- ============================================================
 -- GAS BAR (F7)
 -- ============================================================
--- Your gear's gas, bottom centre of the screen: "Gas  87 / 100" over a bar that goes green -> amber -> red.
+-- Your gear's gas in the style of RQ's gas bar: rounded black track, gradient fill, and the text inside
+-- it ("GAS   87%   87 / 100"). Drawing has no gradient fill, so the fill is a row of 2 px strips. Each
+-- one is placed once, and after that only the strips whose state changes are touched.
 -- Current gas = the "Gas" attribute on your character (Workspace.World.Characters.<you>): the game sends
 -- every change to the server ("UpdateMetadata") and the server mirrors it there.
 -- Max gas = OdmClass: MaxGas = <gear's MaxGas> + a bonus from the server. The per-gear MaxGas values
@@ -631,8 +637,9 @@ local GEAR_MAX_GAS = {
 local GasBar = { on = true, gear = nil, bonus = 0, checkAt = -1, els = nil,
     px = nil, py = nil,                  -- your position (top-left of the bar); nil = default spot
     drag = nil, wasDown = false }        -- drag = { ox, oy } while Shift-dragging
-local GB_W, GB_H = 260, 14
-local GB_AMBER, GB_RED = 50, 20          -- percent: at or below these the bar turns amber / red
+local GB_W, GB_H = 240, 14
+local GB_GRAD = { { 45, 125, 255 }, { 170, 80, 255 } }   -- 2-5 colours, empty end first
+local GB_SLICE = 2                       -- strip width in px
 local GB_FILE = "VerfallMini_GasBar.txt"  -- "x,y", written when a drag ends, read at load
 local gbMouse = LocalPlayer:GetMouse()
 
@@ -643,7 +650,7 @@ pcall(function()
     end
 end)
 
--- Hold Shift (either one) and drag the bar or its text with the left mouse button. Free the cursor
+-- Hold Shift (either one) and drag the bar with the left mouse button. Free the cursor
 -- first if the game has it locked. Saved to GB_FILE when you let go, so it stays put next time.
 local function gbShift()
     for _, vk in ipairs({ 0x10, 0xA0, 0xA1 }) do
@@ -660,7 +667,7 @@ local function gbDrag(x, y, vw, vh)
     if GasBar.drag then
         if down then
             GasBar.px = math.clamp(mx - GasBar.drag.ox, 0, math.max(0, vw - GB_W))
-            GasBar.py = math.clamp(my - GasBar.drag.oy, 20, math.max(20, vh - GB_H))
+            GasBar.py = math.clamp(my - GasBar.drag.oy, 0, math.max(0, vh - GB_H))
         else
             GasBar.drag = nil
             pcall(function()
@@ -670,41 +677,118 @@ local function gbDrag(x, y, vw, vh)
             end)
         end
     elseif down and not GasBar.wasDown and gbShift()
-        and mx >= x and mx <= x + GB_W and my >= y - 20 and my <= y + GB_H then
+        and mx >= x and mx <= x + GB_W and my >= y and my <= y + GB_H then
         -- only a press that STARTS on the bar picks it up (not a held click dragged onto it)
         GasBar.drag = { ox = mx - x, oy = my - y }
     end
     GasBar.wasDown = down
 end
 
+-- Colour at t (0 = empty end, 1 = full end), blended in linear light like RQ's, so it doesn't go dull
+-- between two colours.
+local function gbColorAt(stops, t)
+    local x = math.clamp(t, 0, 1) * (#stops - 1)
+    local i = math.min(#stops - 2, math.floor(x))
+    local u, a, b = x - i, stops[i + 1], stops[i + 2]
+    local o = {}
+    for k = 1, 3 do
+        local la, lb = (a[k] / 255) ^ 2.2, (b[k] / 255) ^ 2.2
+        o[k] = math.floor(255 * (la + (lb - la) * u) ^ (1 / 2.2) + 0.5)
+    end
+    return Color3.fromRGB(o[1], o[2], o[3])
+end
+
+local function gbDestroy()
+    local e = GasBar.els
+    GasBar.els = nil
+    if not e then return end
+    for _, d in ipairs(e.all) do pcall(function() d:Remove() end) end
+end
+
+-- Builds the bar once, and again only when its size changes. Everything made goes in e.all, so even
+-- a build that fails half way gets cleaned up. e.ready stays nil then, and it isn't retried each tick.
 local function gbMake()
-    if GasBar.els then return GasBar.els end
-    local e = {}
-    pcall(function()
-        e.bg = Drawing.new("Square")
-        e.bg.Filled, e.bg.Color, e.bg.Transparency, e.bg.ZIndex = true, Color3.fromRGB(15, 15, 18), 0.75, 50
-        e.fill = Drawing.new("Square")
-        e.fill.Filled, e.fill.Transparency, e.fill.ZIndex = true, 0.95, 51
-        e.edge = Drawing.new("Square")
-        e.edge.Filled, e.edge.Thickness, e.edge.Color, e.edge.Transparency, e.edge.ZIndex =
-            false, 1, Color3.fromRGB(0, 0, 0), 1, 52
-        e.text = Drawing.new("Text")
-        e.text.Size, e.text.Center, e.text.Outline, e.text.Color, e.text.ZIndex =
-            15, true, true, Color3.fromRGB(240, 240, 240), 53
-    end)
+    if GasBar.els and GasBar.els.w == GB_W and GasBar.els.h == GB_H then return GasBar.els end
+    gbDestroy()
+    local e = { w = GB_W, h = GB_H, all = {}, slices = {}, shown = false }
     GasBar.els = e
+    pcall(function()
+        local function add(kind, z)
+            local d = Drawing.new(kind)
+            e.all[#e.all + 1] = d
+            d.Visible = false
+            d.ZIndex = z
+            return d
+        end
+        local function square(z, color, filled, corner)
+            local d = add("Square", z)
+            d.Color, d.Filled, d.Transparency, d.Thickness, d.Corner = color, filled, 1, 1, corner
+            return d
+        end
+        e.bg = square(55, Color3.fromRGB(0, 0, 0), true, 4)
+        e.bg.Size = Vector2.new(e.w, e.h)
+        local sliceH = math.max(1, e.h - 4)
+        for i = 1, math.ceil((e.w - 4) / GB_SLICE) do
+            local d = square(56, Color3.fromRGB(255, 255, 255), true, 0)
+            d.Size = Vector2.new(GB_SLICE, sliceH)
+            e.slices[i] = { o = d, x0 = (i - 1) * GB_SLICE, w = GB_SLICE, vis = false }
+        end
+        e.sliceH = sliceH
+        e.border = square(57, Color3.fromRGB(60, 60, 66), false, 4)
+        e.border.Size = Vector2.new(e.w, e.h)
+        e.text = add("Text", 58)
+        e.text.Size, e.text.Center, e.text.Outline, e.text.Color = 12, true, true, Color3.fromRGB(255, 255, 255)
+        pcall(function() e.text.Font = Drawing.Fonts.SystemBold end)
+        e.ready = true
+    end)
     return e
 end
 
 local function gbHide()
-    if not GasBar.els then return end
-    for _, d in pairs(GasBar.els) do pcall(function() d.Visible = false end) end
+    local e = GasBar.els
+    if not (e and e.shown) then return end
+    e.shown = false
+    for _, d in ipairs(e.all) do pcall(function() d.Visible = false end) end
+    for _, sl in ipairs(e.slices) do sl.vis = false end
 end
 
-local function gbDestroy()
-    if not GasBar.els then return end
-    for _, d in pairs(GasBar.els) do pcall(function() d:Remove() end) end
-    GasBar.els = nil
+local function gbDraw(gas, max, x, y)
+    local e = gbMake()
+    if not e.ready then return end
+    local frac = math.clamp(gas / max, 0, 1)
+    if e.x ~= x or e.y ~= y then
+        e.x, e.y = x, y
+        e.bg.Position, e.border.Position = Vector2.new(x, y), Vector2.new(x, y)
+        for _, sl in ipairs(e.slices) do sl.o.Position = Vector2.new(x + 2 + sl.x0, y + 2) end
+        -- Matcha's Text.Center centres it vertically too
+        e.text.Position = Vector2.new(x + math.floor(e.w / 2), y + math.floor(e.h / 2))
+    end
+    if e.grad ~= GB_GRAD then
+        e.grad = GB_GRAD
+        for i, sl in ipairs(e.slices) do sl.o.Color = gbColorAt(GB_GRAD, (i - 0.5) / #e.slices) end
+    end
+    if not e.shown then
+        e.shown = true
+        e.bg.Visible, e.border.Visible, e.text.Visible = true, true, true
+    end
+    local fill = math.floor((e.w - 4) * frac + 0.5)
+    for _, sl in ipairs(e.slices) do
+        local w = math.clamp(fill - sl.x0, 0, GB_SLICE)
+        if (w > 0) ~= sl.vis then
+            sl.vis = w > 0
+            sl.o.Visible = sl.vis
+        end
+        if w > 0 and w ~= sl.w then
+            sl.w = w
+            sl.o.Size = Vector2.new(w, e.sliceH)
+        end
+    end
+    local text = string.format("GAS   %d%%   %d / %d", math.floor(frac * 100 + 0.5),
+        math.floor(gas + 0.5), math.floor(max + 0.5))
+    if text ~= e.label then
+        e.label = text
+        e.text.Text = text
+    end
 end
 
 -- the equipped gear's name (a string), found among the character's children
@@ -730,12 +814,16 @@ local function gbTick()
         end)
         GasBar.bonus = b or 0
     end
-    local gas = tonumber(char:GetAttribute("Gas"))
+    -- 10 reads a second at most, even while dragging (reading an attribute is the slow part)
+    if now - (GasBar.gasAt or -1) >= 0.09 then
+        GasBar.gasAt = now
+        GasBar.gas = tonumber(char:GetAttribute("Gas"))
+    end
+    local gas = GasBar.gas
     if not (GasBar.gear and gas) then gbHide(); return end
     local max = (GEAR_MAX_GAS[GasBar.gear] or 100) + (GasBar.bonus or 0)
     if gas > max then max = gas end
     if max <= 0 then gbHide(); return end
-    local frac = math.clamp(gas / max, 0, 1)
 
     local vw, vh = 1920, 1080
     pcall(function() local vp = Workspace.CurrentCamera.ViewportSize; vw, vh = vp.X, vp.Y end)
@@ -743,18 +831,15 @@ local function gbTick()
     local x = GasBar.px or math.floor(vw / 2 - GB_W / 2)
     local y = GasBar.py or math.floor(vh - 200)
     pcall(gbDrag, x, y, vw, vh)
-    x, y = math.floor(GasBar.px or x), math.floor(GasBar.py or y)
-    local col = frac * 100 <= GB_RED and Color3.fromRGB(235, 70, 60)
-        or frac * 100 <= GB_AMBER and Color3.fromRGB(240, 180, 60) or Color3.fromRGB(80, 220, 120)
+    gbDraw(gas, max, math.floor(GasBar.px or x), math.floor(GasBar.py or y))
+end
 
-    local e = gbMake()
-    if not (e.bg and e.fill and e.edge and e.text) then return end
-    e.bg.Position, e.bg.Size, e.bg.Visible = Vector2.new(x, y), Vector2.new(GB_W, GB_H), true
-    e.fill.Position, e.fill.Size, e.fill.Color = Vector2.new(x, y), Vector2.new(math.floor(GB_W * frac + 0.5), GB_H), col
-    e.fill.Visible = frac > 0
-    e.edge.Position, e.edge.Size, e.edge.Visible = Vector2.new(x, y), Vector2.new(GB_W, GB_H), true
-    e.text.Text = string.format("Gas  %d / %d", math.floor(gas + 0.5), math.floor(max + 0.5))
-    e.text.Position, e.text.Visible = Vector2.new(x + GB_W / 2, y - 18), true
+-- Is the mouse on the bar? (Shift is often just sprinting, so Shift alone doesn't speed the loop up.)
+local function gbHover()
+    local e = GasBar.els
+    if not (e and e.shown and e.x) then return false end
+    local mx, my = gbMouse.X, gbMouse.Y
+    return mx >= e.x and mx <= e.x + e.w and my >= e.y and my <= e.y + e.h
 end
 
 local function toggleGasBar()
@@ -943,6 +1028,20 @@ local function pickText(t, k, old)
     return v
 end
 
+-- 2 to 5 colours written as "#RRGGBB"; one bad colour keeps the old gradient
+local function pickGradient(t, k, old)
+    local list = t[k]
+    if type(list) ~= "table" or #list < 2 or #list > 5 then return old end
+    local out = {}
+    for i = 1, #list do
+        if type(list[i]) ~= "string" then return old end
+        local r, g, b = string.match(list[i], "^#(%x%x)(%x%x)(%x%x)$")
+        if not b then return old end
+        out[i] = { tonumber(r, 16), tonumber(g, 16), tonumber(b, 16) }
+    end
+    return out
+end
+
 local function tierText(t)
     return table.concat({ tostring(t.HookRange), tostring(t.OdmHookVeloGain), tostring(t.OdmPassiveVeloGain),
         tostring(t.GasConservation), tostring(t.OdmVeloCap) }, "|")
@@ -1000,8 +1099,7 @@ local function applyConfig(cfg, live)
     SWEEP_MARGIN        = pickNum(n, "margin", 0, 500, SWEEP_MARGIN)
     GB_W                = math.floor(pickNum(g, "width", 120, 500, GB_W))
     GB_H                = math.floor(pickNum(g, "height", 6, 40, GB_H))
-    GB_AMBER            = pickNum(g, "amber", 1, 100, GB_AMBER)
-    GB_RED              = pickNum(g, "red", 0, 99, GB_RED)
+    GB_GRAD             = pickGradient(g, "gradient", GB_GRAD)
 
     -- keys
     local keys = pickTable(cfg, "keys")
@@ -1090,8 +1188,8 @@ end)
 task.spawn(function()
     while running() do
         if GasBar.on then pcall(gbTick) end
-        -- 10 Hz normally; smooth (~100 Hz) only while Shift is held, so dragging follows the mouse
-        if GasBar.on and (GasBar.drag or gbShift()) then task.wait(0.01) else task.wait(0.1) end
+        -- 10 Hz normally; smooth (~100 Hz) only while dragging, or with Shift held over the bar
+        if GasBar.on and (GasBar.drag or (gbHover() and gbShift())) then task.wait(0.01) else task.wait(0.1) end
     end
     gbDestroy()
 end)
@@ -1114,8 +1212,9 @@ task.spawn(function()
         -- iskeypressed reads the whole PC, not just Roblox: without this, typing in another window (or
         -- picking a key in the settings app) would trigger actions. Coming back, or a rebind, waits for
         -- every key to be let go first, so a key that's still held down doesn't fire.
+        -- Shift counts as "not active" too: Roblox has its own shortcuts, like Shift+F5.
         local okF, focused = pcall(isrbxactive)
-        local active = not okF or focused ~= false
+        local active = (not okF or focused ~= false) and not gbShift()
         if keysChanged or not active then
             keysChanged, ready = false, false
             wasDown, heldSince, holdFired = {}, {}, {}
@@ -1129,13 +1228,14 @@ task.spawn(function()
                 -- fires ONCE when held for HOLD_TIME; letting go re-arms it
                 if ready and down then
                     if not wasDown[k.id] then heldSince[k.id], holdFired[k.id] = os.clock(), false end
-                    if not holdFired[k.id] and os.clock() - (heldSince[k.id] or os.clock()) >= HOLD_TIME then
+                    if not holdFired[k.id] and os.clock() - (heldSince[k.id] or os.clock()) >= HOLD_TIME
+                        and not gbShift() then
                         holdFired[k.id] = true
                         pcall(k.fn)
                     end
                 end
             elseif ready and down and not wasDown[k.id]
-                and os.clock() - (lastFire[k.id] or -1) >= 0.2 then
+                and os.clock() - (lastFire[k.id] or -1) >= 0.2 and not gbShift() then   -- in case Shift went down since
                 lastFire[k.id] = os.clock()
                 pcall(k.fn)
             end
