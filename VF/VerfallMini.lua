@@ -3,6 +3,9 @@
 -- Hotkeys (unchanged):  F1/F2/F3 = buff tiers   F4 = NoGrab   F5 = Nape Extender   F6 = everything on/off
 --                       HOLD F7 (0.6 s) = Gas Bar on/off (on from load). Hold Shift and drag it with the mouse to move it.
 --
+-- Shifter Grab Warning: warns when a nearby PLAYER shifter starts a grab and draws the estimated reach.
+-- It doesn't block the grab. It's the only part that reads memory, and nothing here writes to memory directly.
+--
 -- WHAT WAS CRASHING IT
 --   Matcha is an EXTERNAL VM: an instance it hands you is just a memory address, it does not keep
 --   the object alive. Once a titan despawns, any stored part reference points at freed memory, and
@@ -849,6 +852,343 @@ local function toggleGasBar()
 end
 
 -- ============================================================
+-- SHIFTER GRAB WARNING  (only reads; it doesn't block grabs)
+-- ============================================================
+-- A player shifter's grab is checked in THEIR game, so nothing here can stop it. This watches for their
+-- grab animation, and works out the grab box the way the game does (ShifterClass.ArmHitboxParams):
+--   * one straight box per arm, attached to the UpperArm: the widest and deepest arm part, and the
+--     length of UpperArm + LowerArm + Hand, plus 7.5 studs on each axis. It doesn't bend at the elbow.
+--   * cooldown from the start of the grab: 3 s for the Colossal, 1.25 s for the others.
+-- The box is only on for part of the animation (at markers we can't read), so this warns from the start.
+-- Lag also means they see you, and you see them, a moment late. Treat it as a guide.
+--
+-- Playing animations are READ from memory (never written), because GetPlayingAnimationTracks fails here.
+-- Same steps as FrQ's Slammer check, tested live on another player 2026-12-01 (~0.26 ms a read):
+--   Animator+2336 -> list head; node -> next at +0, AnimationTrack at +16; track+160 -> Animation, +188
+--   speed, +192 time; Animation+168 -> id text. Each class is checked (Instance+24 -> descriptor, +8 ->
+--   name), so if a Roblox update moves things it should find nothing, and a message says so.
+-- A listed animation can be stopped, so a grab only counts if it has just appeared or its time is moving.
+-- As everywhere in this script, only addresses and plain values are kept between passes.
+local GW = { on = true, box = true, range = 500 }
+do
+    local ACTIVE, NODE_TRACK, TRACK_ANIM, TRACK_SPEED, TRACK_TIME = 2336, 16, 160, 188, 192
+    local ANIM_ID, CLASS_DESC, CLASS_NAME = 168, 24, 8
+    local GRABS = {
+        ["114285964694499"] = "Left", ["98104933898186"]  = "Right",   -- nine of the types, Colossal included
+        ["108204630904109"] = "Left", ["80173314679772"]  = "Right",   -- Jaws
+        ["111761477006279"] = "Left", ["128444622069451"] = "Right",   -- Crawler
+    }
+    local SIDES, ARM = { "Left", "Right" }, { "UpperArm", "LowerArm", "Hand" }
+    local EXTRA = 7.5          -- studs the game adds to each axis
+    local BODY = 2.5           -- roughly half your height: this close to the box counts as in reach
+    local FIND_EVERY = 1       -- seconds between looking for new shifters
+    local STALE_AFTER = 5      -- seconds near a shifter without reading one animation = something moved
+    local EDGES = { { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 1, 3 }, { 2, 4 }, { 5, 7 }, { 6, 8 },
+        { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 } }
+    local RED, ORANGE, GREY = Color3.fromRGB(255, 70, 70), Color3.fromRGB(255, 170, 60), Color3.fromRGB(200, 200, 205)
+
+    local shifters = {}        -- [model address] = { type, animator, readAt, Left = {}, Right = {}, ready }
+    local anyShifter, foundAt = false, -1
+    local folder, folderAt = nil, -1
+    local els, shown = nil, false
+    local blindTime, lastTick, told = 0, nil, false
+
+    local function rd(kind, a)
+        local ok, v = pcall(memory_read, kind, a)
+        if ok then return v end
+        return nil
+    end
+    local function rnum(a)
+        local v = rd("float", a)
+        if type(v) == "number" and v == v and math.abs(v) < 100000 then return v end
+        return nil
+    end
+    local function rptr(a)
+        if type(a) ~= "number" or a <= 4096 then return nil end
+        local v = rd("uintptr_t", a)
+        if type(v) == "number" and v > 4096 then return v end
+        return nil
+    end
+    local function rstr(a)
+        if type(a) ~= "number" or a <= 4096 then return nil end
+        local v = rd("string", a)
+        if type(v) == "string" then return v end
+        return nil
+    end
+    local function classOf(inst)
+        local d = rptr(inst and inst + CLASS_DESC)
+        return d and rstr(rptr(d + CLASS_NAME)) or nil
+    end
+
+    -- Returns the grab animations in the list ({ Left = { time, speed }, ... }) and how many tracks it read.
+    local function readGrabs(animator)
+        local found, tracks = {}, 0
+        local head = rptr(animator + ACTIVE)
+        local node, guard = head and rptr(head), 0
+        while node and node ~= head and guard < 32 do
+            guard = guard + 1
+            local track = rptr(node + NODE_TRACK)
+            if track and classOf(track) == "AnimationTrack" then
+                tracks = tracks + 1
+                local anim = rptr(track + TRACK_ANIM)
+                if anim and classOf(anim) == "Animation" then
+                    local id = rstr(rptr(anim + ANIM_ID))
+                    local side = id and GRABS[string.match(id, "%d+") or ""]
+                    local at = side and rnum(track + TRACK_TIME)
+                    if at then found[side] = { time = at, speed = rnum(track + TRACK_SPEED) or 1 } end
+                end
+            end
+            node = rptr(node)
+        end
+        return found, tracks
+    end
+
+    local function characters()
+        local now = os.clock()
+        if folder == nil or now - folderAt > 3 then
+            folderAt, folder = now, nil
+            pcall(function()
+                local world = Workspace:FindFirstChild("World")
+                folder = world and world:FindFirstChild("Characters") or nil
+            end)
+        end
+        local kids
+        if folder then pcall(function() kids = folder:GetChildren() end) end
+        return type(kids) == "table" and kids or {}
+    end
+
+    -- Shifters have R15-style arms. Verfall's people are R6, so they don't have these parts.
+    local function findShifters()
+        local live, any = {}, false
+        local me, mine = LocalPlayer.Name, nil
+        pcall(function() mine = addrOf(LocalPlayer.Character) end)
+        for _, m in ipairs(characters()) do
+            local k = addrOf(m)
+            if k ~= "" and k ~= mine then
+                local isOne, kind, animator = false, nil, nil
+                pcall(function()
+                    if m.Name == me or m:GetAttribute("PlayerName") == me then return end
+                    if not (m:FindFirstChild("LeftUpperArm") and m:FindFirstChild("RightUpperArm")) then return end
+                    isOne = true
+                    kind = m:GetAttribute("ShifterType")
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local a = hum and hum:FindFirstChildOfClass("Animator")
+                    animator = a and tonumber(a.Address) or nil
+                end)
+                if isOne then
+                    local info = shifters[k]
+                    if not info or info.animator ~= animator then info = { Left = {}, Right = {} } end
+                    info.animator = animator
+                    info.kind = type(kind) == "string" and kind ~= "" and kind or nil
+                    live[k], any = info, true
+                end
+            end
+        end
+        shifters, anyShifter = live, any
+    end
+
+    local function updateArm(info, s, g, now)
+        if not g then
+            s.time, s.active = nil, false
+            return
+        end
+        -- "Just appeared" only means something if this shifter was also read a moment ago
+        local appeared = s.time == nil and info.readAt ~= nil and now - info.readAt < 0.5
+        local moving = s.time ~= nil and math.abs(g.time - s.time) > 0.0005
+        local again = moving and g.time < s.time - 0.05
+        s.time = g.time
+        if appeared or moving then
+            if not s.active or again then
+                local slow = info.kind == "Colossal" or (info.kind == nil and g.speed > 0.05 and g.speed < 0.6)
+                local began = now - math.clamp(g.time / math.max(g.speed, 0.1), 0, 10)
+                info.ready = began + (slow and 3 or 1.25)
+            end
+            s.active, s.movedAt = true, now
+        elseif s.active and now - s.movedAt > 0.25 then
+            s.active = false
+        end
+    end
+
+    -- The arm's grab box: centre, its three directions and half sizes. nil if a part is missing.
+    local function armBox(m, side)
+        local b
+        pcall(function()
+            local upper = m:FindFirstChild(side .. "UpperArm")
+            local upperSize = upper.Size
+            local w, len, d = 0, 0, 0
+            for _, n in ipairs(ARM) do
+                local part = m:FindFirstChild(side .. n)
+                if part then
+                    local size = part.Size
+                    w, len, d = math.max(w, size.X), len + size.Y, math.max(d, size.Z)
+                end
+            end
+            local cf, p = upper.CFrame, upper.Position
+            local r, u, l = cf.RightVector, cf.UpVector, cf.LookVector
+            local off = (upperSize.Y - len) * 0.5
+            b = { x = p.X + u.X * off, y = p.Y + u.Y * off, z = p.Z + u.Z * off,
+                r = r, u = u, l = l, hw = (w + EXTRA) / 2, hl = (len + EXTRA) / 2, hd = (d + EXTRA) / 2 }
+        end)
+        if type(b) == "table" and b.hl == b.hl then return b end
+        return nil
+    end
+
+    -- Studs from a point to the closest part of the box (0 = inside it)
+    local function distanceTo(b, p)
+        local dx, dy, dz = p.X - b.x, p.Y - b.y, p.Z - b.z
+        local function past(v, half) return math.max(math.abs(dx * v.X + dy * v.Y + dz * v.Z) - half, 0) end
+        local a, c, e = past(b.r, b.hw), past(b.u, b.hl), past(b.l, b.hd)
+        return math.sqrt(a * a + c * c + e * e)
+    end
+
+    function GW.hide()
+        if not (els and shown) then return end
+        shown = false
+        for _, d in ipairs(els.all) do pcall(function() d.Visible = false end) end
+    end
+    function GW.destroy()
+        local e = els
+        els, shown = nil, false
+        if not e then return end
+        for _, d in ipairs(e.all) do pcall(function() d:Remove() end) end
+    end
+
+    -- Made the first time there's something to show. Everything goes in els.all, so it always gets removed.
+    local function make()
+        if els then return els end
+        els = { all = {}, lines = {} }
+        pcall(function()
+            local function add(kind, z)
+                local d = Drawing.new(kind)
+                els.all[#els.all + 1] = d
+                d.Visible = false
+                d.ZIndex = z
+                return d
+            end
+            for i = 1, #EDGES do
+                local line = add("Line", 50)
+                line.Thickness, line.Transparency = 2, 1
+                els.lines[i] = line
+            end
+            els.title, els.sub = add("Text", 60), add("Text", 60)
+            for i, text in ipairs({ els.title, els.sub }) do
+                text.Size, text.Center, text.Outline = i == 1 and 26 or 15, true, true
+                pcall(function() text.Font = Drawing.Fonts.SystemBold end)
+            end
+            els.ready = true
+        end)
+        return els
+    end
+
+    local function drawBox(e, b, color)
+        local pts = {}
+        if b then
+            for i = 0, 7 do
+                local sx = i % 2 == 0 and -b.hw or b.hw
+                local sy = math.floor(i / 2) % 2 == 0 and -b.hl or b.hl
+                local sz = i < 4 and -b.hd or b.hd
+                local ok, v, on = pcall(WorldToScreen, Vector3.new(
+                    b.x + b.r.X * sx + b.u.X * sy + b.l.X * sz,
+                    b.y + b.r.Y * sx + b.u.Y * sy + b.l.Y * sz,
+                    b.z + b.r.Z * sx + b.u.Z * sy + b.l.Z * sz))
+                if ok and on == true and v then pts[i + 1] = v end
+            end
+        end
+        for i, edge in ipairs(EDGES) do
+            local line, from, to = e.lines[i], pts[edge[1]], pts[edge[2]]
+            if from and to then
+                line.From, line.To, line.Color, line.Visible = from, to, color, true
+            else
+                line.Visible = false
+            end
+        end
+    end
+
+    local function draw(title, sub, color, b)
+        local e = make()
+        if not e.ready then return end
+        local vw, vh = 1920, 1080
+        pcall(function() local vp = Workspace.CurrentCamera.ViewportSize; vw, vh = vp.X, vp.Y end)
+        shown = true
+        local x, y = math.floor(vw / 2), math.floor(vh * 0.2)
+        e.title.Visible = title ~= nil
+        if title then
+            e.title.Text, e.title.Color, e.title.Position = title, color, Vector2.new(x, y)
+        end
+        e.sub.Text, e.sub.Color, e.sub.Position = sub, title and color or GREY, Vector2.new(x, y + 26)
+        e.sub.Visible = true
+        drawBox(e, GW.box and b or nil, color)
+    end
+
+    -- One pass. Returns how long to wait: slow when no shifter is in range, 20 times a second when one is.
+    function GW.tick()
+        local now = os.clock()
+        local dt = lastTick and math.min(now - lastTick, 0.5) or 0
+        lastTick = now
+        if now - foundAt >= FIND_EVERY then
+            foundAt = now
+            findShifters()
+        end
+        local me = anyShifter and myPosition() or nil
+        local okF, focused = pcall(isrbxactive)
+        if not me or (okF and focused == false) then
+            GW.hide()
+            return 0.25
+        end
+
+        local best, cool, near, read = nil, nil, false, 0
+        for _, m in ipairs(characters()) do
+            local info = shifters[addrOf(m)]
+            if info and info.animator then
+                local far
+                pcall(function() far = (m:FindFirstChild("HumanoidRootPart").Position - me).Magnitude end)
+                if type(far) == "number" and far <= GW.range then
+                    near = true
+                    local found, tracks = readGrabs(info.animator)
+                    read = read + tracks
+                    for _, side in ipairs(SIDES) do
+                        local s = info[side]
+                        updateArm(info, s, found[side], now)
+                        if s.active then
+                            local b = armBox(m, side)
+                            local gap = b and distanceTo(b, me)
+                            if not best or (gap or far) < best.sort then
+                                best = { sort = gap or far, gap = gap, far = far, side = side, box = b, info = info }
+                            end
+                        end
+                    end
+                    info.readAt = now
+                    if info.ready and info.ready > now and (not cool or far < cool.far) then
+                        cool = { far = far, left = info.ready - now, info = info }
+                    end
+                end
+            end
+        end
+
+        -- A shifter always plays something (idle, walk...), so reading nothing for a while means it can't see them
+        if near and read == 0 then blindTime = blindTime + dt else blindTime = 0 end
+        if blindTime >= STALE_AFTER and not told then
+            told = true
+            toast("Grab Warning can't read shifter animations. It may need an update")
+        end
+
+        if best then
+            local inReach = best.gap ~= nil and best.gap <= BODY
+            local title = inReach and ("IN GRAB REACH: " .. string.upper(best.side) .. " ARM")
+                or ("GRAB: " .. string.upper(best.side) .. " ARM")
+            local sub = (best.info.kind or "Shifter") .. "  |  "
+                .. (best.gap and (math.floor(best.gap) .. " studs from its reach") or (math.floor(best.far) .. " studs away"))
+            draw(title, sub, inReach and RED or ORANGE, best.box)
+        elseif cool then
+            draw(nil, string.format("%s grab cooldown: %.1fs", cool.info.kind or "Shifter", cool.left), GREY, nil)
+        else
+            GW.hide()
+        end
+        return near and 0.05 or 0.25
+    end
+end
+
+-- ============================================================
 -- APPLYING A TIER (values live in TIERS at the top of the file)
 -- ============================================================
 
@@ -1049,7 +1389,7 @@ end
 
 -- The on/off settings. When one CHANGES in the file it's switched right away. The others are left
 -- alone, so saving something else doesn't undo what you switched in game with a key.
-local START = { noGrab = true, noBite = true, autoPin = true, nape = false, gas = true }
+local START = { noGrab = true, noBite = true, autoPin = true, nape = false, gas = true, grabWarn = true }
 local SWITCH = {
     noGrab = function(v)
         if Features.NoGrab ~= v then setNoGrab(v); reportNoGrab() end
@@ -1065,6 +1405,10 @@ local SWITCH = {
     end,
     nape = function(v) if Features.NapeFollow ~= v then toggleNape() end end,
     gas = function(v) if GasBar.on ~= v then toggleGasBar() end end,
+    grabWarn = function(v)
+        GW.on = v
+        if not v then GW.hide() end
+    end,
 }
 
 -- live = false at load (nothing is running yet: only set the values), true for a save while running
@@ -1093,6 +1437,8 @@ local function applyConfig(cfg, live)
     -- numbers
     local f, n, g = pickTable(cfg, "features"), pickTable(cfg, "nape"), pickTable(cfg, "gas")
     AutoPinEvery        = pickNum(f, "pinEvery", 1, 30, AutoPinEvery)
+    GW.box              = pickBool(f, "grabBox", GW.box)
+    GW.range            = pickNum(f, "grabRange", 100, 1000, GW.range)
     Features.ExtendNape = pickBool(n, "extend", Features.ExtendNape)
     NapeFollowRange     = pickNum(n, "range", 30, 900, NapeFollowRange)
     MAX_NAPES           = math.floor(pickNum(n, "max", 1, 20, MAX_NAPES))
@@ -1123,6 +1469,7 @@ local function applyConfig(cfg, live)
         autoPin = pickBool(f, "autoPin", START.autoPin),
         nape    = pickBool(n, "on", START.nape),
         gas     = pickBool(g, "on", START.gas),
+        grabWarn = pickBool(f, "grabWarn", START.grabWarn),
     }
     for name, v in pairs(want) do
         if v ~= START[name] then
@@ -1134,6 +1481,7 @@ local function applyConfig(cfg, live)
         Features.NoGrab, Features.NoBite, Features.AutoPin = START.noGrab, START.noBite, START.autoPin
         Features.NapeFollow = START.nape
         GasBar.on = START.gas
+        GW.on = START.grabWarn
     end
 end
 
@@ -1174,6 +1522,7 @@ local function UnloadScript()
     -- (released attributes are skipped inside restoreOriginalBuffs).
     restoreOriginalBuffs()
     gbDestroy()
+    GW.destroy()
     _G.VERFALL_MINI = nil
     clearSignal()              -- last, so this copy's signal loop can't write the file again
 end
@@ -1224,6 +1573,23 @@ task.spawn(function()
         if GasBar.on and (GasBar.drag or (gbHover() and gbShift())) then task.wait(0.01) else task.wait(0.1) end
     end
     gbDestroy()
+end)
+
+-- Shifter Grab Warning loop: needs memory_read, so it says so and stops if Matcha doesn't have it
+task.spawn(function()
+    if type(memory_read) ~= "function" then
+        if GW.on then toast("Grab Warning needs Unsafe Luau turned on in Matcha") end
+        return
+    end
+    while running() do
+        local pause = 0.25
+        if GW.on then
+            local ok, wait = pcall(GW.tick)
+            if ok and type(wait) == "number" then pause = wait else GW.hide() end
+        end
+        task.wait(pause)
+    end
+    GW.destroy()
 end)
 
 print("[Verfall Minimal] Started with " .. (savedCfg and "your saved settings" or "default settings"))
