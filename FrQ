@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.80"
+GUI.Version = "v9.81"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -14828,9 +14828,14 @@ end)()
         -- Every hit posts {note, offset, part}: the server sees the timing a player would send.
         -- Visible reads nil through Matcha, so a judged note is told apart by its position (past
         -- the line) and by remembering which ones were pressed.
+        -- v9.81: Roblox REUSES a freed note's memory address for the next note, often in the same
+        -- frame (notes leave and arrive in one commit). Keying names/records by address alone
+        -- skipped ~1 note in 5, in clusters (the "stops for a second" report), so names are read
+        -- every scan and a record whose note jumps back above the line, or whose hit time jumps,
+        -- starts over.
         do
             local secGtr = tab:Section("Guitar", "Left", "Plays the instrument notes for you")
-            local GT = { state = "off", acc = 100, offset = 0, notes = 0, presses = 0 }
+            local GT = { state = "off", acc = 100, offset = 0, notes = 0, presses = 0, reused = 0, gap = 0 }
             pcall(function() rawset(_G, "RQGT", GT) end)
             local gtGen = 0
             -- What the Key label shows -> Windows virtual-key code. The label is
@@ -14879,7 +14884,7 @@ end)()
                     local col, colAt = nil, -99
                     local cx, cy, cw, ch = 0, 0, 1, 1
                     local keys, keysAt = {}, -99
-                    local seen, nameOf, down = {}, {}, {}
+                    local seen, down = {}, {}
                     local lastScan, active = -99, false
                     -- A press is seen by the game on its NEXT frame, and this loop only checks
                     -- once a frame, so pressing on time lands ~1.5 frames late on average. Lead by
@@ -14942,7 +14947,13 @@ end)()
                             return
                         end
                         rec.lane = laneOf(x)
-                        rec.n, rec.sum = rec.n + 1, rec.sum + now + (HIT - y) * K
+                        local est = now + (HIT - y) * K
+                        if rec.T and math.abs(est - rec.T) > 0.15 then
+                            -- a different note now lives at this address: start it over
+                            rec.n, rec.sum, rec.len, rec.planned, rec.off = 0, 0, nil, false, nil
+                            GT.reused = GT.reused + 1
+                        end
+                        rec.n, rec.sum = rec.n + 1, rec.sum + est
                         rec.T = rec.sum / rec.n
                         if rec.len == nil and bodies then
                             for _, b in ipairs(bodies[rec.lane] or {}) do
@@ -14961,18 +14972,21 @@ end)()
                         if active and lastNow then
                             local d = now - lastNow
                             if d > 0 and d < 0.1 then dtE = dtE * 0.9 + d * 0.1 end
+                            if d > GT.gap then GT.gap = d end   -- longest stall seen while playing
                         end
                         lastNow = now
                         if not col or now - colAt > 2 then
                             colAt = now
-                            col = nil
+                            local found = nil
                             pcall(function()
                                 local pg = plrs.LocalPlayer:FindFirstChild("PlayerGui")
                                 local ins = pg and pg:FindFirstChild("Instrument")
                                 ins = ins and ins:FindFirstChild("Instrument")
                                 local perf = ins and ins:FindFirstChild("Performance")
-                                col = perf and perf:FindFirstChild("Column")
+                                found = perf and perf:FindFirstChild("Column")
                             end)
+                            -- one failed lookup must not drop a working Column mid-song
+                            if found or not col then col = found end
                         end
                         if not col then
                             GT.state = "no guitar screen"
@@ -14992,12 +15006,8 @@ end)()
                                     local a = aof(c)
                                     if a then
                                         live[a] = true
-                                        local nm = nameOf[a]
-                                        if nm == nil then
-                                            nm = ""
-                                            pcall(function() nm = c.Name end)
-                                            nameOf[a] = nm
-                                        end
+                                        local nm = ""
+                                        pcall(function() nm = c.Name end)
                                         if nm == "Head" then
                                             heads[#heads + 1] = { inst = c, a = a }
                                         elseif nm == "Body" then
@@ -15012,7 +15022,6 @@ end)()
                                         end
                                     end
                                 end
-                                for a in pairs(nameOf) do if not live[a] then nameOf[a] = nil end end
                                 for a in pairs(seen) do if not live[a] then seen[a] = nil end end
                                 -- your lane binds, off the receptors' Key labels (re-read every 2 s)
                                 if now - keysAt > 2 and #targets > 0 then
@@ -15028,10 +15037,17 @@ end)()
                                 active = #heads > 0
                                 for _, h in ipairs(heads) do
                                     local rec = seen[h.a]
+                                    if rec and rec.done then
+                                        -- a finished note's address handed to a NEW note: the new
+                                        -- one is back above the line
+                                        local _, y = rect(h.inst)
+                                        if y and y < HIT - 0.05 then rec = nil; GT.reused = GT.reused + 1 end
+                                    end
                                     if not rec then
-                                        rec = { inst = h.inst, n = 0, sum = 0 }
+                                        rec = { n = 0, sum = 0 }
                                         seen[h.a] = rec
                                     end
+                                    rec.inst = h.inst
                                     if not rec.done then measure(rec, now, bodies) end
                                 end
                             end
