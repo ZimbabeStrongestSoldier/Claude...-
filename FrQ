@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.82"
+GUI.Version = "v9.80"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -1707,43 +1707,8 @@ local function espRegisterObj(obj)
     }
 end
 
--- v9.81 Workspace lookups, shared. Workspace is thousands of children on some maps and every
--- top-level lookup walks all of them (measured on the landmine map: FindFirstChild("Animals")
--- ~406 ms, FindFirstChild("Titans") ~295 ms). On GUI: the main chunk is near the 200-local limit.
--- GUI.WsFolder(name): a Workspace folder, remembered until it leaves the game; a missing one is
--- looked for again at most every 15 s.
-GUI._wsFolders = {}
-GUI.WsFolder = function(name)
-    local e = GUI._wsFolders[name]
-    if not e then e = { at = -1e9 }; GUI._wsFolders[name] = e end
-    local f = e.f
-    if f then
-        local par
-        pcall(function() par = f.Parent end)
-        if par ~= nil then return f end
-        e.f, f = nil, nil
-    end
-    local now = os.clock()
-    if now - e.at < 15 then return nil end
-    e.at = now
-    pcall(function() f = Workspace:FindFirstChild(name) end)
-    e.f = f
-    return f
-end
--- GUI.WsKids(maxAge): one Workspace:GetChildren() list, reused by anything that asks within
--- maxAge seconds of it (the ESP scans in one tick, the death log, Actor ESP's world sweep).
-GUI.WsKids = function(maxAge)
-    local now = os.clock()
-    if GUI._wsKids and now - GUI._wsKidsAt <= (maxAge or 0) then return GUI._wsKids end
-    local kids
-    pcall(function() kids = Workspace:GetChildren() end)
-    if type(kids) ~= "table" then return {} end
-    GUI._wsKids, GUI._wsKidsAt = kids, now
-    return kids
-end
-
-local function espScan(kids)
-    for _, obj in pairs(kids or GUI.WsKids(0)) do
+local function espScan()
+    for _, obj in pairs(Workspace:GetChildren()) do
         espRegisterObj(obj)
     end
 end
@@ -1865,8 +1830,8 @@ local function marcsRegisterObj(obj)
     end
 end
 
-local function marcsScan(kids)
-    for _, obj in pairs(kids or GUI.WsKids(0)) do
+local function marcsScan()
+    for _, obj in pairs(Workspace:GetChildren()) do
         marcsRegisterObj(obj)
     end
 end
@@ -2012,8 +1977,8 @@ local function gearRegisterObj(obj)
     }
 end
 
-local function gearScan(kids)
-    for _, obj in pairs(kids or GUI.WsKids(0)) do
+local function gearScan()
+    for _, obj in pairs(Workspace:GetChildren()) do
         gearRegisterObj(obj)
     end
 end
@@ -2130,8 +2095,8 @@ local function resupplyRegisterObj(obj)
     }
 end
 
-local function resupplyScan(kids)
-    for _, obj in pairs(kids or GUI.WsKids(0)) do
+local function resupplyScan()
+    for _, obj in pairs(Workspace:GetChildren()) do
         resupplyRegisterObj(obj)
     end
 end
@@ -2490,7 +2455,7 @@ local function titanRegisterObj(titanModel)
 end
 
 local function titanScan()
-    local titansFolder = GUI.WsFolder("Titans")
+    local titansFolder = Workspace:FindFirstChild("Titans")
     if not titansFolder then return end
     for _, titanModel in ipairs(titansFolder:GetChildren()) do
         titanRegisterObj(titanModel)
@@ -2781,7 +2746,7 @@ end
 local function liveTitans()
     local list = {}
     pcall(function()
-        local f = GUI.WsFolder("Titans")
+        local f = Workspace:FindFirstChild("Titans")
         if f then list = f:GetChildren() end
     end)
     return list
@@ -3080,7 +3045,7 @@ local function animalRegisterObj(animalModel)
 end
 
 local function animalScan()
-    local animalsFolder = GUI.WsFolder("Animals")
+    local animalsFolder = Workspace:FindFirstChild("Animals")
     if not animalsFolder then return end
     for _, animalModel in ipairs(animalsFolder:GetChildren()) do
         animalRegisterObj(animalModel)
@@ -4351,25 +4316,8 @@ end
 -- worn: every step is nil-guarded and the bar says "(no pack)". Everything on GUI: the main chunk
 -- is near Lua's 200-local limit.
 do
-    -- v9.81: through LocalPlayer.Character (a few dozen children) instead of
-    -- Workspace:FindFirstChild(<you>), which walks every Workspace child (~390 ms on the landmine
-    -- map) and ran every 0.25 s while the bar was up. Only if Character isn't set is the Workspace
-    -- model looked up, remembered, and looked up again at most every 3 s.
-    local wsChar, wsCharAt = nil, -1e9
     local function readGaspack()
-        local ch = LocalPlayer.Character
-        if not ch then
-            if wsChar then
-                local par
-                pcall(function() par = wsChar.Parent end)
-                if par == nil then wsChar = nil end
-            end
-            if not wsChar and os.clock() - wsCharAt >= 3 then
-                wsCharAt = os.clock()
-                pcall(function() wsChar = Workspace:FindFirstChild(LocalPlayer.Name) end)
-            end
-            ch = wsChar
-        end
+        local ch = Workspace:FindFirstChild(LocalPlayer.Name)
         local att = ch and ch:FindFirstChild("attachment_Gaspack")
         local pack = att and att:FindFirstChild("Gaspack")
         local inter = pack and pack:FindFirstChild("Interaction")
@@ -5843,7 +5791,7 @@ local function deathLogUpdate()
     -- workspaces.
     local liveByName
     pcall(function()
-        local kids = GUI.WsKids(1)
+        local kids = Workspace:GetChildren()
         if not kids then return end
         local n = #kids
         local lbn = {}
@@ -6428,9 +6376,6 @@ end)()  -- /Music
     local BUDGET       = 0.002
     local ROSTER_EVERY = 2
     local WORLD_EVERY  = 3
-    -- NPCs that sit in Workspace with a Humanoid but aren't players: without this they read as hidden
-    -- characters and get an Actor label. Exact model names.
-    local ACTOR_IGNORE = { Requiem_Tailor = true, Requiem_Recruiter = true, Requiem_Instructor = true }
     local REREAD_EVERY = 30
     local COLOR_ACTOR  = Color3.fromRGB(40, 255, 90)
     local COLOR_STAFF  = Color3.fromRGB(255, 120, 230)
@@ -6654,7 +6599,7 @@ end)()  -- /Music
     local function worldStep(now, deadline)
         if not world then
             if now - worldAt < WORLD_EVERY then return false end
-            pcall(function() world = GUI.WsKids(1.5) end)
+            pcall(function() world = Workspace:GetChildren() end)
             worldIdx, hiddenSeen, ragdollsSeen = 0, {}, {}
             if not world then worldAt = now; return false end
         end
@@ -6681,7 +6626,7 @@ end)()  -- /Music
                             changed = true
                         end
                     end
-                elseif not rosterSet[nm] and not notCharacter[nm] and not ACTOR_IGNORE[nm] then
+                elseif not rosterSet[nm] and not notCharacter[nm] then
                     local hum
                     pcall(function() hum = m:FindFirstChildOfClass("Humanoid") end)
                     if hum then hiddenSeen[nm] = m else notCharacter[nm] = true end
@@ -7440,8 +7385,8 @@ do
     -- single hitch but shows every mine immediately, where the chunked cadence
     -- would dribble them in over ~9 seconds in workspace order (not distance
     -- order, so the nearby ones would not even come first). Upkeep is chunked.
-    function LANDMINE.scan(shared)
-        local kids = shared or GUI.WsKids(0)
+    function LANDMINE.scan()
+        local kids = Workspace:GetChildren()
         local total = #kids
         if total == 0 then return end
         if LANDMINE.NeedFull then
@@ -7644,16 +7589,12 @@ local function ESPLoop()
             -- the ESP toggle on.
             scanTimer = scanTimer + 1
             if scanTimer >= 67 then
-                -- one Workspace list for every scan this tick (was one GetChildren per feature)
-                local wsKids = nil
-                if oreOn or MARCS.Enabled or GEAR.Enabled or RESUPPLY.Enabled or GUI.CounterVisible
-                    or LANDMINE.Enabled then wsKids = GUI.WsKids(0) end
-                if oreOn then espScan(wsKids); espCleanup() end
-                if MARCS.Enabled then marcsScan(wsKids); marcsCleanup() end
-                if GEAR.Enabled then gearScan(wsKids); gearCleanup() end
-                if RESUPPLY.Enabled or GUI.CounterVisible then resupplyScan(wsKids); resupplyCleanup() end
+                if oreOn then espScan(); espCleanup() end
+                if MARCS.Enabled then marcsScan(); marcsCleanup() end
+                if GEAR.Enabled then gearScan(); gearCleanup() end
+                if RESUPPLY.Enabled or GUI.CounterVisible then resupplyScan(); resupplyCleanup() end
                 if RESUPPLY.Enabled or GUI.CounterVisible then updateResupplyCounter() end
-                if LANDMINE.Enabled then LANDMINE.scan(wsKids); LANDMINE.cleanup() end
+                if LANDMINE.Enabled then LANDMINE.scan(); LANDMINE.cleanup() end
                 if TITAN.Enabled or TITAN.SlammerESP then
                     titanScan(); titanCleanup()
                     if TITAN.SlammerESP and TITAN.SlammerTick then TITAN.SlammerTick() end
@@ -7661,7 +7602,7 @@ local function ESPLoop()
                 if ANIMAL.Enabled then animalScan(); animalCleanup() end
                 if GUI.CounterVisible then
                     pcall(function()
-                        local titans = GUI.WsFolder("Titans")
+                        local titans = Workspace:FindFirstChild("Titans")
                         GUI.TitanCount = titans and #titans:GetChildren() or 0
                     end)
                 end
@@ -9084,16 +9025,7 @@ task.spawn(function()
         -- instead of every frame. Opening the menu or a panel is picked up within 0.1 s.
         local busy = geoLive or GUI.PlayerListOpen or GUI.EnchantsOpen or GUI.RSDiffOpen
             or R.dragKey or R.resizeKey or R.scrollOff or GUI.PLSearchFocused or down
-        -- v9.81: capped at ~144 passes a second. A bare task.wait() resumes ~3600 times a second
-        -- and every pass redraws, on the same Lua thread ESP, the pins and auto-parry share. The
-        -- short waits in the repeat are just clock checks; animation uses the real R.dt.
-        if busy then
-            local due = (R.frameAt or 0) + 1 / 144
-            repeat task.wait() until os.clock() >= due or not GUI.Running
-            R.frameAt = os.clock()
-        else
-            task.wait(0.1)
-        end
+        if busy then task.wait() else task.wait(0.1) end
     end
 end)
 end)()  -- /Requiem UI smooth engine
@@ -12831,15 +12763,6 @@ end)()
             end
             saveState()
             saveCache()
-            -- v9.81: a key this whole sweep didn't find is noted, so Apply doesn't freeze again on it,
-            -- and the sweep time is kept so a half load doesn't re-sweep on every Apply either.
-            local missed = GUI._charMissed or {}
-            GUI._charMissed = missed
-            local nowM = os.clock()
-            GUI._charSweptAt = nowM
-            for k in pairs(CFG) do
-                if cache[k] and #cache[k] > 0 then missed[k] = nil else missed[k] = nowM end
-            end
             -- Loaded means the stat pins can work. Anything less stays locked, so Load Values can be
             -- pressed again: a half load used to hide the button and leave a rejoin as the only way out.
             if found > 0 and statsReady() then
@@ -12852,23 +12775,13 @@ end)()
         -- cached entries for a key; lazily sweep just that one key if the cache is still empty
         local function entriesFor(key)
             if cache[key] and #cache[key] > 0 then return cache[key] end
-            -- first use this session: ONE sweep for ALL keys. v9.81: since v9.76 a half load leaves
-            -- `warmed` false, and every Apply then ran the whole ~15 s sweep again; now at most once a
-            -- minute from here (the Load Values button still sweeps whenever it's pressed).
-            if not warmed and os.clock() - (GUI._charSweptAt or -1e9) >= 60 then pcall(warm) end
+            if not warmed then pcall(warm) end            -- first use this session: ONE sweep for ALL keys
             if cache[key] and #cache[key] > 0 then return cache[key] end
             local cfg = CFG[key]; if not cfg then return {} end
             if STAT[key] then                             -- a stat the sweep missed: no second freeze
                 if walkStats() > 0 then saveState(); saveCache() end
                 if cache[key] and #cache[key] > 0 then return cache[key] end
             end
-            -- v9.81: this used to run a 4-5 s getgc on EVERY Apply of a key that isn't in memory
-            -- (gear not worn, or gone since the sweep). Now a missed key is searched for again at
-            -- most once a minute.
-            local missed = GUI._charMissed or {}
-            GUI._charMissed = missed
-            if missed[key] and os.clock() - missed[key] < 60 then return {} end
-            missed[key] = os.clock()
             local ok, entries = pcall(function() return getgc(key) end)
             if not ok or type(entries) ~= "table" then return {} end
             local safe = {}
@@ -12878,7 +12791,6 @@ end)()
             cache[key] = safe
             scrubStats()
             safe = cache[key]
-            if #safe > 0 then missed[key] = nil end
             if safe[1] and savedDefault[key] == nil then savedDefault[key] = tonumber(safe[1].value) end
             if #safe > 0 and statsReady() then warmed = true; if _G.RequiemCharVals then _G.RequiemCharVals.warmed = true end end
             saveCache()
@@ -13878,14 +13790,6 @@ end)()
                 apply = action("Spyglass", "Spyglass", function() return applyKeys(SPY, { 200, 200 }) end),
                 restore = function() resetMany("Spyglass", SPY, "Spyglass") end,
             })
-            -- Reload Gas (v9.82, asked for back): the gas bar's click as a button. Unlike the click, it
-            -- also re-scans a bar that already shows gas, for when the reading looks stuck. Same ~10 s
-            -- freeze; before Load Values it runs Load Values (the panel is locked until then anyway).
-            -- No new local: this function is near its local limit.
-            tab:Section("Gas Bar", "Left", "Reload the gas bar's reading"):Button("Reload Gas  (~10s freeze)", function()
-                if GUI.CharIsLoading and GUI.CharIsLoading() then return end   -- a scan is already running
-                if GUI.CharReloadGas then GUI.CharReloadGas() end
-            end)
         end
         -- Presets list the sections in the order the pages show them.
         do
@@ -14898,11 +14802,7 @@ end)()
                             end
                         end
                     end
-                    -- v9.81: was a bare task.wait() (~3600 passes a second) the whole time it's on.
-                    -- Now 30 ms naps, which still notice a minigame starting or ending at once, and
-                    -- a bare wait only when the next tap is due within 12 ms.
-                    local left = (EP.state == "pressing E") and (epInterval - (clk() - lastTap)) or 1
-                    if left > 0.012 then task.wait(math.min(0.03, left - 0.01)) else task.wait() end
+                    task.wait()
                 end
                 pcall(keyrelease, VK_E)
                 if epGen == myGen then EP.state = "off" end
@@ -14911,6 +14811,287 @@ end)()
         secAuto:Slider("E Tap Interval", epInterval, 1 / 100, 1 / 20, 1 / 2, "s", function(v)
             epInterval = tonumber(v) or epInterval
         end):Tooltip("seconds between E taps while waiting for the next minigame. 0.10 = ten a second")
+
+        -- ---------- Guitar autoplay (instrument rhythm game, v9.80) ----------
+        -- Plays the 4-lane note chart by pressing YOUR lane keys: real OS key presses that go
+        -- through the game's own judge, like Auto Skillcheck. Decompiled 2026-12-02 from
+        -- Client.User.Miscellaneous.ClientInstrumentHandler + Interfaces...Instrument.PerformancePage:
+        --   * PlayerGui.Instrument.Instrument.Performance.Column holds the 4 receptors (each a
+        --     `Target` button with a `Key` label showing your bind) and, flattened beside them,
+        --     every note on screen as `Outline` / `Body` (holds only) / `Head` frames;
+        --   * a Head's centre sits at Y scale (1 - (noteTime - songTime) / 0.85) * 0.88 of the
+        --     Column, so its height says exactly how long until it reaches the hit line (0.88);
+        --   * a hold's Body ends at its Head and is as tall as the hold is long;
+        --   * judge: |offset| <= 0.05 Perfect, 0.10 Good, 0.15 Bad; a hold's release is Perfect
+        --     from 0.15 s early, and it completes on its own at its end;
+        --   * notes mount 0.85 s before the line, so every note is seen well in advance.
+        -- Every hit posts {note, offset, part}: the server sees the timing a player would send.
+        -- Visible reads nil through Matcha, so a judged note is told apart by its position (past
+        -- the line) and by remembering which ones were pressed.
+        do
+            local secGtr = tab:Section("Guitar", "Left", "Plays the instrument notes for you")
+            local GT = { state = "off", acc = 100, offset = 0, notes = 0, presses = 0 }
+            pcall(function() rawset(_G, "RQGT", GT) end)
+            local gtGen = 0
+            -- What the Key label shows -> Windows virtual-key code. The label is
+            -- string.upper(GetStringForKeyCode(key)), or the KeyCode's Name when that is empty
+            -- (so letters read "A", the numpad reads "KeypadFive").
+            local GT_VK = {
+                SPACE = 0x20, RETURN = 0x0D, ENTER = 0x0D, TAB = 0x09,
+                LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28,
+                LEFTSHIFT = 0xA0, RIGHTSHIFT = 0xA1, LEFTCONTROL = 0xA2, RIGHTCONTROL = 0xA3,
+                LEFTALT = 0xA4, RIGHTALT = 0xA5,
+                [";"] = 0xBA, SEMICOLON = 0xBA, ["="] = 0xBB, EQUALS = 0xBB, [","] = 0xBC, COMMA = 0xBC,
+                ["-"] = 0xBD, MINUS = 0xBD, ["."] = 0xBE, PERIOD = 0xBE, ["/"] = 0xBF, SLASH = 0xBF,
+                ["`"] = 0xC0, BACKQUOTE = 0xC0, ["["] = 0xDB, LEFTBRACKET = 0xDB, ["\\"] = 0xDC,
+                BACKSLASH = 0xDC, ["]"] = 0xDD, RIGHTBRACKET = 0xDD, ["'"] = 0xDE, QUOTE = 0xDE,
+                KEYPADPLUS = 0x6B, KEYPADMINUS = 0x6D, KEYPADMULTIPLY = 0x6A, KEYPADDIVIDE = 0x6F,
+                KEYPADPERIOD = 0x6E,
+            }
+            for i, w in ipairs({ "ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE" }) do
+                GT_VK[w] = 0x2F + i
+                GT_VK["KEYPAD" .. w] = 0x5F + i
+            end
+            for i = 1, 12 do GT_VK["F" .. i] = 0x6F + i end
+            local function gtVK(text)
+                local t = string.upper(tostring(text or "")):gsub("%s", "")
+                if #t == 1 then
+                    local b = string.byte(t)
+                    if (b >= 65 and b <= 90) or (b >= 48 and b <= 57) then return b end
+                end
+                return GT_VK[t]
+            end
+
+            secGtr:Toggle("Auto Guitar", false, function(on)
+                gtGen = gtGen + 1
+                if not on then GT.state = "off"; return end
+                local myGen = gtGen
+                GT.state = "starting"
+                task.spawn(function()
+                    local HIT, SCROLL = 0.88, 0.85
+                    local K = SCROLL / HIT        -- seconds per one full Column height of travel
+                    local SCAN = 1 / 10           -- child list + new notes
+                    local NEAR = 0.3              -- re-read a note every frame once it is this close
+                    local TAP = 3 / 100
+                    local TAIL_EARLY = 4 / 100    -- let go of a hold this early (Perfect up to 0.15)
+                    local clk = os.clock
+                    local plrs = game:GetService("Players")
+                    local col, colAt = nil, -99
+                    local cx, cy, cw, ch = 0, 0, 1, 1
+                    local keys, keysAt = {}, -99
+                    local seen, nameOf, down = {}, {}, {}
+                    local lastScan, active = -99, false
+                    -- A press is seen by the game on its NEXT frame, and this loop only checks
+                    -- once a frame, so pressing on time lands ~1.5 frames late on average. Lead by
+                    -- that much, measured from the loop's own frame time (offline test: 25 ms late
+                    -- without it, centred with it).
+                    local dtE, lastNow = 1 / 60, nil
+
+                    local function aof(inst)
+                        local ok, a = pcall(function() return inst.Address end)
+                        if ok and a ~= nil then return tostring(a) end
+                        return nil
+                    end
+                    local function laneOf(x)
+                        local l = math.floor((x - cx) / cw * 4) + 1
+                        if l < 1 then l = 1 elseif l > 4 then l = 4 end
+                        return l
+                    end
+                    -- centre of a frame as Column fractions (x, y) plus its height fraction
+                    local function rect(inst)
+                        local p, s
+                        if not pcall(function() p, s = inst.AbsolutePosition, inst.AbsoluteSize end) or not (p and s) then
+                            return nil
+                        end
+                        return p.X + s.X / 2, (p.Y + s.Y / 2 - cy) / ch, s.Y / ch, (p.Y + s.Y - cy) / ch
+                    end
+                    local function focused()
+                        local ok, r = pcall(isrbxactive)
+                        if ok then return r end
+                        return true
+                    end
+                    -- the menu draws INSIDE Roblox and polls keys while open (see Press E after minigame)
+                    local geoRef, geoAt = nil, 0
+                    local function menuBusy(now)
+                        local g = _G.RQGeo
+                        if g ~= geoRef then geoRef, geoAt = g, now end
+                        return type(g) == "table" and g.open == true and (now - geoAt) <= 0.25
+                    end
+                    -- One roll per note. Perfect lands inside +/-12 ms of the line (window 50 ms);
+                    -- the rest are a mix of Good, Bad and the odd miss (nil = leave it). Each aims
+                    -- at the middle of its own window so a frame of error can't change the result.
+                    local function plan()
+                        if math.random() * 100 < (GT.acc or 100) then
+                            return (math.random() * 2 - 1) * 0.012
+                        end
+                        local r = math.random()
+                        local sign = math.random() < 0.5 and -1 or 1
+                        if r < 0.55 then return sign * (0.068 + math.random() * 0.016) end
+                        if r < 0.8 then return sign * (0.118 + math.random() * 0.014) end
+                        return nil
+                    end
+                    local function releaseAll()
+                        for lane, d in pairs(down) do pcall(keyrelease, d.vk); down[lane] = nil end
+                    end
+                    -- measure one note: when it hits the line, how long it is held, what to do
+                    local function measure(rec, now, bodies)
+                        local x, y = rect(rec.inst)
+                        if not x then return end
+                        if y >= HIT - 0.01 then
+                            if rec.n == 0 then rec.done = true end   -- already at/past the line: judged
+                            return
+                        end
+                        rec.lane = laneOf(x)
+                        rec.n, rec.sum = rec.n + 1, rec.sum + now + (HIT - y) * K
+                        rec.T = rec.sum / rec.n
+                        if rec.len == nil and bodies then
+                            for _, b in ipairs(bodies[rec.lane] or {}) do
+                                if math.abs(b.bottom - y) < 0.015 then rec.len = b.h * K; break end
+                            end
+                            if rec.len == nil and rec.n >= 2 then rec.len = 0 end
+                        end
+                        if not rec.planned then
+                            rec.planned, rec.off = true, plan()
+                            GT.notes = GT.notes + 1
+                        end
+                    end
+
+                    while gtGen == myGen and GUI.Running do
+                        local now = clk()
+                        if active and lastNow then
+                            local d = now - lastNow
+                            if d > 0 and d < 0.1 then dtE = dtE * 0.9 + d * 0.1 end
+                        end
+                        lastNow = now
+                        if not col or now - colAt > 2 then
+                            colAt = now
+                            col = nil
+                            pcall(function()
+                                local pg = plrs.LocalPlayer:FindFirstChild("PlayerGui")
+                                local ins = pg and pg:FindFirstChild("Instrument")
+                                ins = ins and ins:FindFirstChild("Instrument")
+                                local perf = ins and ins:FindFirstChild("Performance")
+                                col = perf and perf:FindFirstChild("Column")
+                            end)
+                        end
+                        if not col then
+                            GT.state = "no guitar screen"
+                            releaseAll()
+                            task.wait(1 / 4)
+                        else
+                            if now - lastScan >= (active and SCAN or 1 / 4) then
+                                lastScan = now
+                                pcall(function()
+                                    local p, s = col.AbsolutePosition, col.AbsoluteSize
+                                    cx, cy, cw, ch = p.X, p.Y, math.max(s.X, 1), math.max(s.Y, 1)
+                                end)
+                                local kids = {}
+                                pcall(function() kids = col:GetChildren() end)
+                                local live, heads, bodies, targets = {}, {}, {}, {}
+                                for _, c in ipairs(kids) do
+                                    local a = aof(c)
+                                    if a then
+                                        live[a] = true
+                                        local nm = nameOf[a]
+                                        if nm == nil then
+                                            nm = ""
+                                            pcall(function() nm = c.Name end)
+                                            nameOf[a] = nm
+                                        end
+                                        if nm == "Head" then
+                                            heads[#heads + 1] = { inst = c, a = a }
+                                        elseif nm == "Body" then
+                                            local x, _, h, bottom = rect(c)
+                                            if x then
+                                                local l = laneOf(x)
+                                                bodies[l] = bodies[l] or {}
+                                                table.insert(bodies[l], { bottom = bottom, h = h })
+                                            end
+                                        elseif nm == "Target" then
+                                            targets[#targets + 1] = c
+                                        end
+                                    end
+                                end
+                                for a in pairs(nameOf) do if not live[a] then nameOf[a] = nil end end
+                                for a in pairs(seen) do if not live[a] then seen[a] = nil end end
+                                -- your lane binds, off the receptors' Key labels (re-read every 2 s)
+                                if now - keysAt > 2 and #targets > 0 then
+                                    keysAt = now
+                                    for _, t in ipairs(targets) do
+                                        local x = rect(t)
+                                        local txt
+                                        pcall(function() local k = t:FindFirstChild("Key"); txt = k and k.Text end)
+                                        local vk = gtVK(txt)
+                                        if x and vk then keys[laneOf(x)] = vk end
+                                    end
+                                end
+                                active = #heads > 0
+                                for _, h in ipairs(heads) do
+                                    local rec = seen[h.a]
+                                    if not rec then
+                                        rec = { inst = h.inst, n = 0, sum = 0 }
+                                        seen[h.a] = rec
+                                    end
+                                    if not rec.done then measure(rec, now, bodies) end
+                                end
+                            end
+
+                            local act = focused() and not menuBusy(now) and not GUI.PLSearchFocused
+                            if not active then
+                                GT.state = "waiting for notes"
+                            elseif not (keys[1] and keys[2] and keys[3] and keys[4]) then
+                                GT.state = "lane keys not readable"
+                            elseif not act then
+                                GT.state = focused() and "paused - menu open" or "paused - Roblox not focused"
+                            else
+                                GT.state = "playing"
+                            end
+                            for _, rec in pairs(seen) do
+                                if not rec.done and rec.T then
+                                    if rec.T - now < NEAR and rec.T - now > 0.02 then measure(rec, now) end
+                                    if rec.off == nil then
+                                        if now > rec.T + 0.2 then rec.done = true end   -- a planned miss
+                                    else
+                                        local at = rec.T + rec.off + (GT.offset or 0) / 1000 - dtE * 1.5
+                                        local vk = keys[rec.lane]
+                                        if now >= at then
+                                            if act and vk then
+                                                -- still holding an earlier note in this lane: let go first
+                                                local d = down[rec.lane]
+                                                if d then pcall(keyrelease, d.vk); down[rec.lane] = nil end
+                                                pcall(keypress, vk)
+                                                GT.presses = GT.presses + 1
+                                                local rel = now + TAP
+                                                if rec.len and rec.len > 0 then
+                                                    rel = math.max(now + 0.05, rec.T + rec.len - TAIL_EARLY)
+                                                end
+                                                down[rec.lane] = { vk = vk, at = rel }
+                                                rec.done = true
+                                            elseif now > rec.T + 0.15 then
+                                                rec.done = true   -- couldn't press in time: let it go
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            for lane, d in pairs(down) do
+                                if now >= d.at then pcall(keyrelease, d.vk); down[lane] = nil end
+                            end
+                            if active or next(down) then task.wait() else task.wait(1 / 10) end
+                        end
+                    end
+                    releaseAll()
+                    if gtGen == myGen then GT.state = "off" end
+                end)
+            end):Tooltip("Plays the guitar for you with your own lane keys, from the moment the notes start. Roblox must be the focused window; it pauses while this menu is open.")
+            secGtr:Slider("Accuracy", GT.acc, 1, 1, 100, "%", function(v)
+                GT.acc = math.max(1, math.min(100, tonumber(v) or GT.acc))
+            end):Tooltip("chance each note is a Perfect. The rest become a mix of Good, Bad and the odd miss, so 100% plays the whole song perfectly")
+            secGtr:Slider("Timing", GT.offset, 5, -60, 60, "ms", function(v)
+                GT.offset = tonumber(v) or GT.offset
+            end):Tooltip("moves every press earlier (-) or later (+). Leave it at 0 unless your hits keep reading early or late")
+        end
+        -- ---------- end Guitar autoplay ----------
 
         local secPanels = tab:Section("Panels", "Right", "Floating windows")
         secPanels:Toggle("Counters", GUI.CounterVisible, function(v)
@@ -15193,7 +15374,7 @@ end)()
         paginate(GUI._charTab, {
             { "Movement", { "Gas Saver", "Velocity", "Grapple", "Aim Assist", "Parry", "Sprint", "Dash" }, icon = "dash" },
             { "Weapons", { "Firearm Manual", "Thunderspears", "Firearm Auto" }, icon = "swords" },
-            { "Misc", { "Swimming", "Breath", "Anxiety", "Spyglass", "Gas Bar" }, icon = "grid" },
+            { "Misc", { "Swimming", "Breath", "Anxiety", "Spyglass" }, icon = "grid" },
             { "Presets", icon = "sliders" },     -- Presets, Save Preset (the last page takes the rest)
         })
         paginate(GUI._setTab, {
