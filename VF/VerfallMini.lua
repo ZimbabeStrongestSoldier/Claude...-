@@ -1218,6 +1218,7 @@ local VeloCap = { on = false, cap = 50, boostAdd = 20, reelAdd = 10,
     boostKey = 0xA0, reelKey = 0xA2,       -- LeftShift, LeftCtrl
     reelHold = false,                       -- false = toggle (default), true = hold-to-reel
     jitter = 0.15,                          -- 0 = flat cap, 1 = full proportional dip when velo drops
+    toggleKey = 0xC0, toggleHold = 2.5,    -- hold ` (backtick) for 2.5s to toggle
     _reelOn = false, _reelWas = false,      -- internal toggle state
     _peak = 0, _lastShown = 0,             -- jitter: peak tracking + smooth transition
     _smooth = false,                        -- true while easing between capped/real display
@@ -1338,6 +1339,12 @@ local function toggleAll()
     end
 end
 
+local function toggleVeloCap()
+    VeloCap.on = not VeloCap.on
+    VeloCap._peak, VeloCap._lastShown, VeloCap._smooth = 0, 0, false
+    toast("VeloCap: " .. (VeloCap.on and "ON (cap " .. VeloCap.cap .. ")" or "OFF"))
+end
+
 -- key = the name shown in messages, code = its Windows key code, hold = must be held for HOLD_TIME.
 -- These are the defaults; the settings app can change all three.
 local HOLD_TIME = 0.6
@@ -1350,6 +1357,7 @@ local HOTKEYS = {
     { id = "nape",   key = "F5", code = 0x74, hold = false, fn = toggleNape },
     { id = "all",    key = "F6", code = 0x75, hold = false, fn = toggleAll },
     { id = "gas",    key = "F7", code = 0x76, hold = true,  fn = toggleGasBar },  -- held, so a stray tap can't hide the bar
+    { id = "velo",   key = "`",  code = 0xC0, hold = true,  holdTime = 2.5, fn = toggleVeloCap },
 }
 
 local function keyName(id)
@@ -1489,7 +1497,12 @@ local function applyConfig(cfg, live)
     VeloCap.boostKey = math.floor(pickNum(vc, "boostKey", 1, 254, VeloCap.boostKey))
     VeloCap.reelKey  = math.floor(pickNum(vc, "reelKey", 1, 254, VeloCap.reelKey))
     VeloCap.reelHold = pickBool(vc, "reelHold", VeloCap.reelHold)
-    VeloCap.jitter   = pickNum(vc, "jitter", 0, 1, VeloCap.jitter)
+    VeloCap.jitter     = pickNum(vc, "jitter", 0, 1, VeloCap.jitter)
+    VeloCap.toggleKey  = math.floor(pickNum(vc, "toggleKey", 1, 254, VeloCap.toggleKey))
+    VeloCap.toggleHold = pickNum(vc, "toggleHold", 0.5, 10, VeloCap.toggleHold)
+    for _, k in ipairs(HOTKEYS) do
+        if k.id == "velo" then k.code, k.holdTime = VeloCap.toggleKey, VeloCap.toggleHold break end
+    end
 
     -- keys
     local keys = pickTable(cfg, "keys")
@@ -1738,7 +1751,7 @@ task.spawn(function()
                 -- fires ONCE when held for HOLD_TIME; letting go re-arms it
                 if ready and down then
                     if not wasDown[k.id] then heldSince[k.id], holdFired[k.id] = os.clock(), false end
-                    if not holdFired[k.id] and os.clock() - (heldSince[k.id] or os.clock()) >= HOLD_TIME
+                    if not holdFired[k.id] and os.clock() - (heldSince[k.id] or os.clock()) >= (k.holdTime or HOLD_TIME)
                         and not gbShift() then
                         holdFired[k.id] = true
                         pcall(k.fn)
