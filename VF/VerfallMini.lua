@@ -1592,13 +1592,20 @@ _G.VERFALL_MINI = { unload = UnloadScript, session = SESSION }
 -- ============================================================
 
 local savedCfg, badCfg = readConfig()
-if savedCfg then applyConfig(savedCfg, false) end
+if savedCfg then
+    local cfgOk, cfgErr = pcall(applyConfig, savedCfg, false)
+    if not cfgOk then warn("[VF] applyConfig error: " .. tostring(cfgErr)) end
+end
 
 pcall(syncTitans)
-startTitanRefresh()
+do local ok, e = pcall(startTitanRefresh); if not ok then warn("[VF] startTitanRefresh error: " .. tostring(e)) end end
 -- Auto Pin off still applies the Startup values once; it just doesn't keep re-applying them
-if Features.AutoPin then applyAutoPin() else pcall(pinAllBuffsOnce) end
-if Features.NapeFollow then applyNapeFollow() end
+if Features.AutoPin then
+    local ok, e = pcall(applyAutoPin); if not ok then warn("[VF] applyAutoPin error: " .. tostring(e)) end
+else pcall(pinAllBuffsOnce) end
+if Features.NapeFollow then
+    local ok, e = pcall(applyNapeFollow); if not ok then warn("[VF] applyNapeFollow error: " .. tostring(e)) end
+end
 
 -- Settings loop: a save in the app applies within about a second
 task.spawn(function()
