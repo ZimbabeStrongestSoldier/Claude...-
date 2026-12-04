@@ -1215,7 +1215,10 @@ end
 --   Set cap to your gear's base cap at your pin level, boostAdd/reelAdd to your gear's values.
 --   Example: Gen 1 at pin 1 → cap 189, boostAdd 20, reelAdd 10 → max shown 219.
 local VeloCap = { on = false, cap = 50, boostAdd = 20, reelAdd = 10,
-    boostKey = 0xA0, reelKey = 0xA2, conn = nil }  -- LeftShift, LeftCtrl
+    boostKey = 0xA0, reelKey = 0xA2,       -- LeftShift, LeftCtrl
+    reelHold = false,                       -- false = toggle (default), true = hold-to-reel
+    _reelOn = false, _reelWas = false,      -- internal toggle state
+    conn = nil }
 
 -- ============================================================
 -- APPLYING A TIER (values live in TIERS at the top of the file)
@@ -1482,6 +1485,7 @@ local function applyConfig(cfg, live)
     VeloCap.reelAdd  = pickNum(vc, "reelAdd", 0, 200, VeloCap.reelAdd)
     VeloCap.boostKey = math.floor(pickNum(vc, "boostKey", 1, 254, VeloCap.boostKey))
     VeloCap.reelKey  = math.floor(pickNum(vc, "reelKey", 1, 254, VeloCap.reelKey))
+    VeloCap.reelHold = pickBool(vc, "reelHold", VeloCap.reelHold)
 
     -- keys
     local keys = pickTable(cfg, "keys")
@@ -1631,6 +1635,8 @@ end)
 
 -- Velocity Display Cap: fires after the game's PreRender callback, so it overwrites the text.
 -- The effective cap rises when the boost/reel keys are held, mirroring the game's own GetVeloCap.
+-- Reel detection: in toggle mode (default) we track press edges and auto-reset when velocity
+-- drops (hooks dropped / landed). In hold mode we just check the raw key.
 VeloCap.conn = RunService.PreRender:Connect(function()
     if not running() or not VeloCap.on then return end
     pcall(function()
@@ -1644,12 +1650,21 @@ VeloCap.conn = RunService.PreRender:Connect(function()
         if not gui or not gui.Enabled then return end
         local label = gui:FindFirstChild("TextLabel")
         if not label then return end
+        local velo = hrp.AssemblyLinearVelocity.Magnitude
         local eCap = VeloCap.cap
         local ok1, b = pcall(iskeypressed, VeloCap.boostKey)
-        local ok2, r = pcall(iskeypressed, VeloCap.reelKey)
         if ok1 and b then eCap = eCap + VeloCap.boostAdd end
-        if ok2 and r then eCap = eCap + VeloCap.reelAdd end
-        if hrp.AssemblyLinearVelocity.Magnitude > eCap then
+        local ok2, rDown = pcall(iskeypressed, VeloCap.reelKey)
+        rDown = ok2 and rDown or false
+        if VeloCap.reelHold then
+            if rDown then eCap = eCap + VeloCap.reelAdd end
+        else
+            if rDown and not VeloCap._reelWas then VeloCap._reelOn = not VeloCap._reelOn end
+            VeloCap._reelWas = rDown
+            if velo < 10 then VeloCap._reelOn = false end
+            if VeloCap._reelOn then eCap = eCap + VeloCap.reelAdd end
+        end
+        if velo > eCap then
             label.Text = string.format("[ %d ]", math.round(eCap))
         end
     end)
