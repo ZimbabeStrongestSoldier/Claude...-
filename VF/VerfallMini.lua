@@ -1214,7 +1214,7 @@ end
 --   APG 1         140  195  210   210  210  210     210         20    10
 --   Set cap to your gear's base cap at your pin level, boostAdd/reelAdd to your gear's values.
 --   Example: Gen 1 at pin 1 → cap 189, boostAdd 20, reelAdd 10 → max shown 219.
-local VeloCap = { on = false, cap = 150, boostAdd = 20, reelAdd = 10,
+local VeloCap = { on = true, cap = 150, boostAdd = 20, reelAdd = 10,
     boostKey = 0xA0, reelKey = 0xA2,       -- LeftShift, LeftCtrl
     reelHold = false,                       -- false = toggle (default), true = hold-to-reel
     jitter = 0.15,                          -- 0 = flat cap, 1 = full proportional dip when velo drops
