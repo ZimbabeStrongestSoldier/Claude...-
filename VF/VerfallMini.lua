@@ -1189,6 +1189,14 @@ do
 end
 
 -- ============================================================
+-- VELOCITY DISPLAY CAP  (Velocity Awareness talent)
+-- ============================================================
+-- The game's VeloCalc module sets the TextLabel every frame on PreRender. Our connection fires
+-- after theirs (connected later) and rewrites the text when the real velocity exceeds the cap.
+-- Only the display changes; the actual speed is untouched. Other players can't see your readout.
+local VeloCap = { on = false, cap = 50, conn = nil }
+
+-- ============================================================
 -- APPLYING A TIER (values live in TIERS at the top of the file)
 -- ============================================================
 
@@ -1446,6 +1454,9 @@ local function applyConfig(cfg, live)
     GB_W                = math.floor(pickNum(g, "width", 120, 500, GB_W))
     GB_H                = math.floor(pickNum(g, "height", 6, 40, GB_H))
     GB_GRAD             = pickGradient(g, "gradient", GB_GRAD)
+    local vc = pickTable(cfg, "veloCalc")
+    VeloCap.on  = pickBool(vc, "on", VeloCap.on)
+    VeloCap.cap = pickNum(vc, "cap", 1, 999, VeloCap.cap)
 
     -- keys
     local keys = pickTable(cfg, "keys")
@@ -1523,6 +1534,7 @@ local function UnloadScript()
     restoreOriginalBuffs()
     gbDestroy()
     GW.destroy()
+    if VeloCap.conn then pcall(function() VeloCap.conn:Disconnect() end) end
     _G.VERFALL_MINI = nil
     clearSignal()              -- last, so this copy's signal loop can't write the file again
 end
@@ -1590,6 +1602,26 @@ task.spawn(function()
         task.wait(pause)
     end
     GW.destroy()
+end)
+
+-- Velocity Display Cap: fires after the game's PreRender callback, so it overwrites the text
+VeloCap.conn = RunService.PreRender:Connect(function()
+    if not running() or not VeloCap.on then return end
+    pcall(function()
+        local char = LocalPlayer.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return end
+        local gui = pg:FindFirstChild("VeloCalc")
+        if not gui or not gui.Enabled then return end
+        local label = gui:FindFirstChild("TextLabel")
+        if not label then return end
+        if hrp.AssemblyLinearVelocity.Magnitude > VeloCap.cap then
+            label.Text = string.format("[ %d ]", math.round(VeloCap.cap))
+        end
+    end)
 end)
 
 print("[Verfall Minimal] Started with " .. (savedCfg and "your saved settings" or "default settings"))
