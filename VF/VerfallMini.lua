@@ -1217,7 +1217,9 @@ end
 local VeloCap = { on = false, cap = 50, boostAdd = 20, reelAdd = 10,
     boostKey = 0xA0, reelKey = 0xA2,       -- LeftShift, LeftCtrl
     reelHold = false,                       -- false = toggle (default), true = hold-to-reel
+    jitter = 0.15,                          -- 0 = flat cap, 1 = full proportional dip when velo drops
     _reelOn = false, _reelWas = false,      -- internal toggle state
+    _peak = 0,                              -- highest velo seen while above cap
     conn = nil }
 
 -- ============================================================
@@ -1486,6 +1488,7 @@ local function applyConfig(cfg, live)
     VeloCap.boostKey = math.floor(pickNum(vc, "boostKey", 1, 254, VeloCap.boostKey))
     VeloCap.reelKey  = math.floor(pickNum(vc, "reelKey", 1, 254, VeloCap.reelKey))
     VeloCap.reelHold = pickBool(vc, "reelHold", VeloCap.reelHold)
+    VeloCap.jitter   = pickNum(vc, "jitter", 0, 1, VeloCap.jitter)
 
     -- keys
     local keys = pickTable(cfg, "keys")
@@ -1665,7 +1668,15 @@ VeloCap.conn = RunService.PreRender:Connect(function()
             if VeloCap._reelOn then eCap = eCap + VeloCap.reelAdd end
         end
         if velo > eCap then
-            label.Text = string.format("[ %d ]", math.round(eCap))
+            if velo > VeloCap._peak then VeloCap._peak = velo end
+            local shown = eCap
+            if VeloCap.jitter > 0 and VeloCap._peak > eCap then
+                local dip = eCap - eCap * (velo / VeloCap._peak)
+                shown = eCap - dip * VeloCap.jitter
+            end
+            label.Text = string.format("[ %d ]", math.round(shown))
+        else
+            VeloCap._peak = 0
         end
     end)
 end)
