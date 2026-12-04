@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.84"
+GUI.Version = "v9.85"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -12577,6 +12577,25 @@ end)()
                     cache[k] = good
                 end
             end
+            -- v9.85: a second table right after the stat table also holds LowGasDrainThreshold (live
+            -- 2026-12-04, ~19 KB from the Velocity slot), so Gas Saver saw two copies and said "not found".
+            -- Keep only the copy in the SAME table as the Velocity slot. The second table is never used
+            -- (the user's rule: it's unknown, so it's risky). Not exactly one such copy: leave the list,
+            -- and statSlot refuses it.
+            local vel = (cache.GearMaxVelocityMultiplier or {})[1]
+            local velTbl = vel and gcAddr({ addr = vel.tbl })
+            if velTbl then
+                for k in pairs(STAT) do
+                    local list = cache[k]
+                    if list and #list > 1 then
+                        local same = {}
+                        for _, e in ipairs(list) do
+                            if gcAddr({ addr = e.tbl }) == velTbl then same[#same + 1] = e end
+                        end
+                        if #same == 1 then cache[k] = same end
+                    end
+                end
+            end
         end
         -- Every stat pin finds its slot from the Velocity slot, so without it the tab is not loaded.
         local function statsReady() return #(cache.GearMaxVelocityMultiplier or {}) > 0 end
@@ -13225,11 +13244,18 @@ end)()
             local aa = anchor and gcAddr(anchor)
             if not aa then return nil end
             local hit, n = nil, 0
+            local same, ns = nil, 0
+            local velTbl = gcAddr({ addr = anchor.tbl })
             for _, e in ipairs(look(key)) do
                 local a = gcAddr(e)
-                if a and math.abs(a - aa) <= 32768 then hit, n = e, n + 1 end
+                if a and math.abs(a - aa) <= 32768 then
+                    hit, n = e, n + 1
+                    if velTbl and gcAddr({ addr = e.tbl }) == velTbl then same, ns = e, ns + 1 end
+                end
             end
-            return n == 1 and hit or nil
+            if n == 1 then return hit end
+            -- v9.85: two copies nearby (Gas Saver's threshold). Only the Velocity slot's own table counts.
+            return ns == 1 and same or nil
         end
         -- values nil = Restore. Your own value is re-read from each slot until our first write, and
         -- again whenever the game changed it since (it no longer holds our last write). Every slot
@@ -13377,6 +13403,32 @@ end)()
                 statWrite("Gas Saver", "Gas saver values", { GAS_T, GAS_M }, nil, "Restored your own gas drain")
             end,
         })
+        -- v9.85 emergency button for "Gas saver values not found". No getgc, so no freeze: it keeps the
+        -- one copy of each gas value that sits in the Velocity slot's own table (checked by memory read),
+        -- and if one is missing, walks that table from the Velocity slot. The second table beside it is
+        -- never used: anything else ends in "not found" and nothing is written.
+        secGasSave:Button("Find Gas Values (no scan)", function()
+            if not gateOK() then notif("Gas Saver", "Press Load Values first", 4) return end
+            task.spawn(function()
+                local vel = cachedFor("GearMaxVelocityMultiplier")[1]
+                local velTbl = vel and gcAddr({ addr = vel.tbl })
+                if not velTbl then notif("Gas Saver", "Velocity not loaded - press Load Values", 5) return end
+                for _, k in ipairs({ GAS_T, GAS_M }) do
+                    local one, count = nil, 0
+                    for _, e in ipairs(cachedFor(k)) do
+                        if gcAddr({ addr = e.tbl }) == velTbl and slotHolds(k, e, CFG[k]) then one, count = e, count + 1 end
+                    end
+                    cache[k] = count == 1 and { one } or nil
+                end
+                if not (cache[GAS_T] and cache[GAS_M]) then pcall(walkStats) end
+                if statSlot(GAS_T, cachedFor) and statSlot(GAS_M, cachedFor) then
+                    saveCache()
+                    notif("Gas Saver", "Found both gas values - Apply Gas Saver works now", 4)
+                else
+                    notif("Gas Saver", "Still not found - rejoin and Load Values again", 5)
+                end
+            end)
+        end)
 
         -- A slider bound to ONE stat (v9.71: Aim Assist and the Misc page). It shows YOUR value once
         -- that is known, and Apply writes only sliders you moved, so a stray click can't change a stat
