@@ -1196,6 +1196,24 @@ end
 -- Only the display changes; the actual speed is untouched. Other players can't see your readout.
 -- The game's GetVeloCap adds BoostVelocity when boosting and ReelSpeed when reeling, so the
 -- displayed cap rises with those inputs too: cap + boostAdd (if Shift held) + reelAdd (if Ctrl held).
+--
+-- GEAR VELOCITY CAPS (before talents; base → base + boost + reel):
+--   Game formula: VeloSoftCap(CapVelocity * (1 + OdmVeloCap pin * CapGainMultiplier))
+--   then clamped to HardVeloCap; boost and reel are added on top.
+--                              BASE CAP BY PIN VALUE            boost  reel
+--   Gear         pin 0  .5    1    1.5   2    3     hard       add    add
+--   Prototype      90  117  129   136  141  149     150         23     0
+--   Mark 2         90  117  129   136  141  149     225         23     0
+--   Gen 0          90  125  144   154  162  172     180         20    10
+--   Gen 1         125  170  189   200  200  200     200         20    10
+--   Gen 2         100  145  164   175  183  194     210         20    10
+--   Gen 3         100  150  175   189  198  211     220         20    10
+--   Gen 4         270  270  270   270  270  270     270         30    20
+--   Sickle        130  188  213   225  225  225     225         20    10
+--   APG 0         125  125  125   125  125  125     125         20    10
+--   APG 1         140  195  210   210  210  210     210         20    10
+--   Set cap to your gear's base cap at your pin level, boostAdd/reelAdd to your gear's values.
+--   Example: Gen 1 at pin 1 → cap 189, boostAdd 20, reelAdd 10 → max shown 219.
 local VeloCap = { on = false, cap = 50, boostAdd = 20, reelAdd = 10,
     boostKey = 0xA0, reelKey = 0xA2, conn = nil }  -- LeftShift, LeftCtrl
 
