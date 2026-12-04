@@ -1580,7 +1580,7 @@ local function UnloadScript()
     restoreOriginalBuffs()
     gbDestroy()
     GW.destroy()
-    if VeloCap.conn then pcall(function() VeloCap.conn:Disconnect() end) end
+    if VeloCap.stepName then pcall(function() RunService:UnbindFromRenderStep(VeloCap.stepName) end) end
     _G.VERFALL_MINI = nil
     clearSignal()              -- last, so this copy's signal loop can't write the file again
 end
@@ -1653,12 +1653,11 @@ task.spawn(function()
     GW.destroy()
 end)
 
--- Velocity Display Cap: fires after the game's PreRender callback, so it overwrites the text.
--- The effective cap rises when the boost/reel keys are held, mirroring the game's own GetVeloCap.
--- Reel detection: in toggle mode (default) we track press edges and auto-reset when velocity
--- drops (hooks dropped / landed). In hold mode we just check the raw key.
+-- Velocity Display Cap: BindToRenderStep at max priority so it always fires AFTER the game's own
+-- VeloCalc PreRender callback, guaranteeing our capped text overwrites the real one.
 do local ok, e = xpcall(function()
-VeloCap.conn = RunService.PreRender:Connect(function()
+local VELOSTEP = "__VF_VeloCap"
+RunService:BindToRenderStep(VELOSTEP, Enum.RenderPriority.Last.Value + 1, function()
     if not running() or not VeloCap.on then return end
     pcall(function()
         local char = LocalPlayer.Character
@@ -1720,8 +1719,9 @@ VeloCap.conn = RunService.PreRender:Connect(function()
         end
     end)
 end)
+VeloCap.stepName = VELOSTEP
 end, function(err) return tostring(err) .. "\n" .. debug.traceback() end)
-if not ok then warn("[VF] VELOCAP CONN ERROR:\n" .. tostring(e)) end end
+if not ok then warn("[VF] VELOCAP BIND ERROR:\n" .. tostring(e)) end end
 
 print("[Verfall Minimal] Started with " .. (savedCfg and "your saved settings" or "default settings"))
 if badCfg then toast("Couldn't read the settings file - using the defaults") end
