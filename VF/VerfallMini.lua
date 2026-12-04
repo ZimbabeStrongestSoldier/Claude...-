@@ -1591,21 +1591,17 @@ _G.VERFALL_MINI = { unload = UnloadScript, session = SESSION }
 -- STARTUP
 -- ============================================================
 
-local savedCfg, badCfg = readConfig()
-if savedCfg then
-    local cfgOk, cfgErr = pcall(applyConfig, savedCfg, false)
-    if not cfgOk then warn("[VF] applyConfig error: " .. tostring(cfgErr)) end
-end
+local savedCfg, badCfg
+local startOk, startErr = xpcall(function()
+    savedCfg, badCfg = readConfig()
+    if savedCfg then applyConfig(savedCfg, false) end
 
-pcall(syncTitans)
-do local ok, e = pcall(startTitanRefresh); if not ok then warn("[VF] startTitanRefresh error: " .. tostring(e)) end end
--- Auto Pin off still applies the Startup values once; it just doesn't keep re-applying them
-if Features.AutoPin then
-    local ok, e = pcall(applyAutoPin); if not ok then warn("[VF] applyAutoPin error: " .. tostring(e)) end
-else pcall(pinAllBuffsOnce) end
-if Features.NapeFollow then
-    local ok, e = pcall(applyNapeFollow); if not ok then warn("[VF] applyNapeFollow error: " .. tostring(e)) end
-end
+    pcall(syncTitans)
+    startTitanRefresh()
+    if Features.AutoPin then applyAutoPin() else pcall(pinAllBuffsOnce) end
+    if Features.NapeFollow then applyNapeFollow() end
+end, function(err) return tostring(err) .. "\n" .. debug.traceback() end)
+if not startOk then warn("[VF] STARTUP ERROR:\n" .. tostring(startErr)) end
 
 -- Settings loop: a save in the app applies within about a second
 task.spawn(function()
@@ -1661,6 +1657,7 @@ end)
 -- The effective cap rises when the boost/reel keys are held, mirroring the game's own GetVeloCap.
 -- Reel detection: in toggle mode (default) we track press edges and auto-reset when velocity
 -- drops (hooks dropped / landed). In hold mode we just check the raw key.
+do local ok, e = xpcall(function()
 VeloCap.conn = RunService.PreRender:Connect(function()
     if not running() or not VeloCap.on then return end
     pcall(function()
@@ -1723,11 +1720,14 @@ VeloCap.conn = RunService.PreRender:Connect(function()
         end
     end)
 end)
+end, function(err) return tostring(err) .. "\n" .. debug.traceback() end)
+if not ok then warn("[VF] VELOCAP CONN ERROR:\n" .. tostring(e)) end end
 
 print("[Verfall Minimal] Started with " .. (savedCfg and "your saved settings" or "default settings"))
 if badCfg then toast("Couldn't read the settings file - using the defaults") end
-toast(string.format("Online - %s/%s/%s: Tiers | %s: NoGrab | %s: Nape | %s: Toggle All | %s: Gas Bar",
-    keyName("t1"), keyName("t2"), keyName("t3"), keyName("noGrab"), keyName("nape"), keyName("all"), keyName("gas")))
+toast(string.format("Online - %s/%s/%s: Tiers | %s: NoGrab | %s: Nape | %s: Toggle All | %s: Gas Bar%s",
+    keyName("t1"), keyName("t2"), keyName("t3"), keyName("noGrab"), keyName("nape"), keyName("all"), keyName("gas"),
+    VeloCap.on and " | `: VeloCap" or ""))
 
 -- ============================================================
 -- HOTKEY THREAD (one thread polls every key)
