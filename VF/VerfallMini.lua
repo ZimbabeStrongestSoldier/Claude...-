@@ -1194,7 +1194,10 @@ end
 -- The game's VeloCalc module sets the TextLabel every frame on PreRender. Our connection fires
 -- after theirs (connected later) and rewrites the text when the real velocity exceeds the cap.
 -- Only the display changes; the actual speed is untouched. Other players can't see your readout.
-local VeloCap = { on = false, cap = 50, conn = nil }
+-- The game's GetVeloCap adds BoostVelocity when boosting and ReelSpeed when reeling, so the
+-- displayed cap rises with those inputs too: cap + boostAdd (if Shift held) + reelAdd (if Ctrl held).
+local VeloCap = { on = false, cap = 50, boostAdd = 20, reelAdd = 10,
+    boostKey = 0xA0, reelKey = 0xA2, conn = nil }  -- LeftShift, LeftCtrl
 
 -- ============================================================
 -- APPLYING A TIER (values live in TIERS at the top of the file)
@@ -1455,8 +1458,12 @@ local function applyConfig(cfg, live)
     GB_H                = math.floor(pickNum(g, "height", 6, 40, GB_H))
     GB_GRAD             = pickGradient(g, "gradient", GB_GRAD)
     local vc = pickTable(cfg, "veloCalc")
-    VeloCap.on  = pickBool(vc, "on", VeloCap.on)
-    VeloCap.cap = pickNum(vc, "cap", 1, 999, VeloCap.cap)
+    VeloCap.on       = pickBool(vc, "on", VeloCap.on)
+    VeloCap.cap      = pickNum(vc, "cap", 1, 999, VeloCap.cap)
+    VeloCap.boostAdd = pickNum(vc, "boostAdd", 0, 200, VeloCap.boostAdd)
+    VeloCap.reelAdd  = pickNum(vc, "reelAdd", 0, 200, VeloCap.reelAdd)
+    VeloCap.boostKey = math.floor(pickNum(vc, "boostKey", 1, 254, VeloCap.boostKey))
+    VeloCap.reelKey  = math.floor(pickNum(vc, "reelKey", 1, 254, VeloCap.reelKey))
 
     -- keys
     local keys = pickTable(cfg, "keys")
@@ -1604,7 +1611,8 @@ task.spawn(function()
     GW.destroy()
 end)
 
--- Velocity Display Cap: fires after the game's PreRender callback, so it overwrites the text
+-- Velocity Display Cap: fires after the game's PreRender callback, so it overwrites the text.
+-- The effective cap rises when the boost/reel keys are held, mirroring the game's own GetVeloCap.
 VeloCap.conn = RunService.PreRender:Connect(function()
     if not running() or not VeloCap.on then return end
     pcall(function()
@@ -1618,8 +1626,13 @@ VeloCap.conn = RunService.PreRender:Connect(function()
         if not gui or not gui.Enabled then return end
         local label = gui:FindFirstChild("TextLabel")
         if not label then return end
-        if hrp.AssemblyLinearVelocity.Magnitude > VeloCap.cap then
-            label.Text = string.format("[ %d ]", math.round(VeloCap.cap))
+        local eCap = VeloCap.cap
+        local ok1, b = pcall(iskeypressed, VeloCap.boostKey)
+        local ok2, r = pcall(iskeypressed, VeloCap.reelKey)
+        if ok1 and b then eCap = eCap + VeloCap.boostAdd end
+        if ok2 and r then eCap = eCap + VeloCap.reelAdd end
+        if hrp.AssemblyLinearVelocity.Magnitude > eCap then
+            label.Text = string.format("[ %d ]", math.round(eCap))
         end
     end)
 end)
