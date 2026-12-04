@@ -1219,7 +1219,8 @@ local VeloCap = { on = false, cap = 50, boostAdd = 20, reelAdd = 10,
     reelHold = false,                       -- false = toggle (default), true = hold-to-reel
     jitter = 0.15,                          -- 0 = flat cap, 1 = full proportional dip when velo drops
     _reelOn = false, _reelWas = false,      -- internal toggle state
-    _peak = 0,                              -- highest velo seen while above cap
+    _peak = 0, _lastShown = 0,             -- jitter: peak tracking + smooth transition
+    _smooth = false,                        -- true while easing between capped/real display
     conn = nil }
 
 -- ============================================================
@@ -1674,9 +1675,31 @@ VeloCap.conn = RunService.PreRender:Connect(function()
                 local dip = eCap - eCap * (velo / VeloCap._peak)
                 shown = eCap - dip * VeloCap.jitter
             end
-            label.Text = string.format("[ %d ]", math.round(shown))
+            if VeloCap._smooth and VeloCap._lastShown > shown then
+                VeloCap._lastShown = VeloCap._lastShown + (shown - VeloCap._lastShown) * 0.1
+                if VeloCap._lastShown - shown < 1 then
+                    VeloCap._smooth = false
+                    VeloCap._lastShown = shown
+                end
+            else
+                VeloCap._lastShown = shown
+                if VeloCap._smooth then VeloCap._smooth = false end
+            end
+            label.Text = string.format("[ %d ]", math.round(VeloCap._lastShown))
+        elseif VeloCap._lastShown > 0 and VeloCap._lastShown < velo then
+            VeloCap._smooth = true
+            VeloCap._lastShown = VeloCap._lastShown + (velo - VeloCap._lastShown) * 0.1
+            if velo - VeloCap._lastShown < 1 then
+                VeloCap._smooth = false
+                VeloCap._lastShown = 0
+                VeloCap._peak = 0
+            else
+                label.Text = string.format("[ %d ]", math.round(VeloCap._lastShown))
+            end
         else
+            VeloCap._lastShown = 0
             VeloCap._peak = 0
+            VeloCap._smooth = false
         end
     end)
 end)
