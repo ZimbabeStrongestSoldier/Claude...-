@@ -1565,6 +1565,8 @@ local function clearSignal()
     end)
 end
 
+local espConns = {}   -- ESP crash guard connections, populated at startup
+
 -- ============================================================
 -- UNLOAD
 -- ============================================================
@@ -1581,6 +1583,7 @@ local function UnloadScript()
     gbDestroy()
     GW.destroy()
     if VeloCap.stepName then pcall(function() RunService:UnbindFromRenderStep(VeloCap.stepName) end) end
+    pcall(function() for _, c in pairs(espConns) do c:Disconnect() end espConns = {} end)
     _G.VERFALL_MINI = nil
     clearSignal()              -- last, so this copy's signal loop can't write the file again
 end
@@ -1602,6 +1605,28 @@ local startOk, startErr = xpcall(function()
     if Features.NapeFollow then applyNapeFollow() end
 end, function(err) return tostring(err) .. "\n" .. debug.traceback() end)
 if not startOk then warn("[VF] STARTUP ERROR:\n" .. tostring(startErr)) end
+
+-- ESP crash guard: when a player's character is about to be removed (shifting, dying, etc.),
+-- destroy any Highlight instances on it so Matcha's ESP doesn't crash on dead references.
+local function guardPlayer(player)
+    if espConns[player] then return end
+    espConns[player] = player.CharacterRemoving:Connect(function(char)
+        if not running() then return end
+        pcall(function()
+            for _, obj in ipairs(char:GetChildren()) do
+                if obj:IsA("Highlight") then pcall(obj.Destroy, obj) end
+            end
+            for _, obj in ipairs(char:GetDescendants()) do
+                if obj:IsA("Highlight") then pcall(obj.Destroy, obj) end
+            end
+        end)
+    end)
+end
+for _, p in ipairs(Players:GetPlayers()) do pcall(guardPlayer, p) end
+Players.PlayerAdded:Connect(function(p) pcall(guardPlayer, p) end)
+Players.PlayerRemoving:Connect(function(p)
+    if espConns[p] then pcall(function() espConns[p]:Disconnect() end); espConns[p] = nil end
+end)
 
 -- Settings loop: a save in the app applies within about a second
 task.spawn(function()
