@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.85"
+GUI.Version = "v9.86"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -6623,6 +6623,16 @@ end)()  -- /Music
         local changed = false
         local char
         pcall(function() char = c.player.Character end)
+        -- Shifter guard: skip destroyed characters and characters parented
+        -- under the Titans folder (the player shifted into a titan form).
+        if char then
+            local par; pcall(function() par = char.Parent end)
+            if not par then char = nil
+            else
+                local pn; pcall(function() pn = par.Name end)
+                if pn == "Titans" then char = nil end
+            end
+        end
         if char ~= c.char then
             c.char = char
             c.part = char and resolvePart(char) or nil
@@ -6821,6 +6831,9 @@ end)()  -- /Music
     local function entryPos(e)
         local char = e.char
         if not char then return nil end
+        -- Shifter guard: verify the character model is still in the world
+        local par; pcall(function() par = char.Parent end)
+        if not par then e.char = nil; e.part = nil; return nil end
         local pos
         if e.part then pcall(function() pos = e.part.Position end) end
         if not pos then
@@ -6867,6 +6880,11 @@ end)()  -- /Music
         local now = os.clock()
         local cands = {}
         for name, e in pairs(ACTOR_ESP.Objects) do
+            if e.char then
+                -- Shifter guard: if the character was destroyed (shifted, etc.), drop the ref now
+                local cpar; pcall(function() cpar = e.char.Parent end)
+                if not cpar then e.char = nil; e.part = nil end
+            end
             if e.char and (e.deadAt == nil or now - e.deadAt > 0.5 or e.deadChar ~= e.char) then
                 local nm = nil
                 pcall(function() nm = e.char.Name end)
@@ -7133,6 +7151,15 @@ end)()
         if p then
             local ch, cn = nil, nil
             pcall(function() ch = p.Character; cn = ch and ch.Name end)
+            -- Shifter guard: skip destroyed characters and titan forms
+            if ch then
+                local par; pcall(function() par = ch.Parent end)
+                if not par then ch = nil; cn = nil
+                else
+                    local pn; pcall(function() pn = par.Name end)
+                    if pn == "Titans" then ch = nil; cn = nil end
+                end
+            end
             -- dead: the Player still points at its body (renamed <name>_ragdoll) until respawn
             local dead = type(cn) == "string" and cn:sub(-8) == "_ragdoll"
             if ch and not dead then return ch, "player list" end
@@ -7144,6 +7171,11 @@ end)()
         if D.Bypass then
             local m = nil
             pcall(function() m = Workspace:FindFirstChild(name) end)
+            -- Shifter guard for bypass mode
+            if m then
+                local par; pcall(function() par = m.Parent end)
+                if not par then m = nil end
+            end
             if m then return m, "workspace" end
             if D.ShowDead then
                 pcall(function() m = Workspace:FindFirstChild(name .. "_ragdoll") end)
@@ -7246,6 +7278,9 @@ end)()
                 end
             end
             for _, nm in ipairs(names) do
+                -- Shifter guard: pcall around each player so a destroyed-model
+                -- error cannot kill the Direct ESP coroutine.
+                pcall(function()
                 local t = track[nm]
                 local d = drawn[nm]
                 if not d then
@@ -7253,6 +7288,11 @@ end)()
                           nameBg = pill(), nameText = text(NAME) }
                     d.nameText.Text = nm
                     drawn[nm] = d
+                end
+                -- Verify tracked model is still in the world
+                if t and t.model then
+                    local mpar; pcall(function() mpar = t.model.Parent end)
+                    if not mpar then t.model = nil; t.part = nil end
                 end
                 local pos = nil
                 local dead = t and t.dead
@@ -7293,6 +7333,7 @@ end)()
                         for _, k in ipairs(KEYS) do d[k].Visible = true end
                     end
                 end
+                end) -- pcall
             end
             task.wait((next(D.On) or next(drawn)) and 1 / 60 or 0.25)   -- nothing on: rest
         end
